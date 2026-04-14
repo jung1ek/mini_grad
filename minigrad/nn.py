@@ -143,9 +143,10 @@ class CrossEntropyLoss:
         pass
 
     def forward(self,logits,targets):
-        # logits might be softmax.
+        # logits might be raw.
         assert targets.shape == logits.shape # targets must be one hot encoding
-        loss = - targets * logits.log()
+        log_probs = logits.log_softmax(-1)
+        loss = - (targets * log_probs).sum(-1)
         return loss.mean()
 
 class BinaryCrossEntropyLoss:
@@ -154,5 +155,6 @@ class BinaryCrossEntropyLoss:
         pass
 
     def forward(self,logits,targets):
-        loss =  - targets * logits.log()+ (1-targets) * (1-logits).log() 
+        eps = 1e-9
+        loss =  - (targets * (logits+eps).log()+ (1-targets) * (1-logits+eps).log())
         return loss.mean()
