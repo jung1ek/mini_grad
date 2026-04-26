@@ -34,9 +34,9 @@ class Module:
         self._parameters = {}
         self.training = True
         
-    def register_buffer(self,name,attr):
-        setattr(Module, name, attr)
-    
+    def register_buffer(self, name, attr):
+        object.__setattr__(self, name, attr)
+
     def modules(self) -> Sequence[Module]:
         m: Dict[str,Module] = self.__dict__["_modules"]
         return list(m.values())
@@ -59,7 +59,7 @@ class Module:
         result = []
         # add parameters from this module
         result.extend(self.__dict__["_parameters"].values())
-        # add parameters from child modules recursively; extend the list from the result of child moudle
+        # add parameters from child modules recursively; extend the list from the result of child module
         for moudule in self.modules():
             result.extend(moudule.parameters()) # like concat two lists
         return result
@@ -74,15 +74,11 @@ class Module:
     
     def __setattr__(self, name, value):
         if isinstance(value, Parameter):
-            self.add_parameter(name, value)
-            self.register_buffer(name,value)
+            self._parameters[name] = value
         elif isinstance(value, Module):
-            self.add_module(name,value)
-            self.register_buffer(name,value)
-        elif isinstance(value, Tensor):
-            self.register_buffer(name,value)
-        else:
-            super().__setattr__(name, value)
+            self._modules[name] = value
+
+        object.__setattr__(self, name, value)
     
     def forward(self, *args, **kwds):
         raise NotImplementedError
