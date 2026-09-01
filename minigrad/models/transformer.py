@@ -26,7 +26,7 @@ def attention(query,key,value,mask=None,dropout=0.1):
     scores = query.matmul(key.transpose(-2,-1)) / math.sqrt(dk)
 
     if mask is not None:
-        scores = scores.masked_fill_(mask,1e-9)
+        scores = scores.masked_fill_(mask,float('-inf'))
     attn = scores.softmax(-1)
     if dropout is not None:
         attn = attn.dropout(dropout)

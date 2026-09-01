@@ -28,7 +28,7 @@ class CPUBuffer(np.ndarray,GenericExecAST):
     }
 
     # object methods
-    def masked_fill(x,mask,value): x[mask]=value; return x.view(CPUBuffer)
+    def masked_fill(x,mask,value): x[mask.data]=value; return x.view(CPUBuffer)
     def relu(x): return np.maximum(0,x)
     def log(x): return np.log(x)
     def exp(x): return np.exp(x)

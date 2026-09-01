@@ -9,7 +9,7 @@ import math
 # other is np.array while doing the broad cast [other] so, this add extra 1 dim
 class Tensor:
     training: bool
-    def __init__(self,data,device=None,requires_grad=None):
+    def __init__(self,data,device=None,requires_grad=None,dtype=None):
         if isinstance(data,list):
             data = np.array(data,dtype=np.float32)
         elif isinstance(data, LazyBuffer) and data.device != device:
@@ -20,7 +20,7 @@ class Tensor:
             # if data.shape == tuple(): # for scalar value, reshape to dim 1
             #     data = data.reshape((1,))
             # creates lazybuffer on specific device, with fromCPU operation LazyOp.
-            self.lazydata = LazyBuffer.fromCPU(data.astype(np.float32),device)
+            self.lazydata = LazyBuffer.fromCPU(data.astype(np.float32) if not dtype else data.astype(dtype),device)
         elif isinstance(data, LazyBuffer):
             self.lazydata = data
         else:
@@ -39,8 +39,13 @@ class Tensor:
         return self.numpy()
     
     def to(self,device:str):
+        if self.device == device:
+            return self
         ret = Tensor(self.lazydata,device)
-        if ret.grad:
+        # preserve autograd attributes across device transfer
+        ret.requires_grad = self.requires_grad
+        ret._ctx = self._ctx
+        if self.grad:
             ret.grad = self.grad.to(device)
         return ret
     
@@ -208,16 +213,27 @@ class Tensor:
         arg, new_shape = [],[]
         # iterate through each slice index.
         for i, rs in enumerate(value if isinstance(value, (list,tuple)) else [value]) if value is not None else []:
-            # if the indexing vlue is int not slice; (1) int , (1:2) slice
-            s = slice(rs,rs+1,None) if isinstance(rs, int) else rs
-            # slice into absolute bounds
-            arg.append((s.start if s.start is not None else 0,(s.stop if s.stop>=0 else self.shape[i]+s.stop) if s.stop is not None else self.shape[i]))
+            # if the indexing value is int not slice; (1) int , (1:2) slice
+            if isinstance(rs, int):
+                # absolute-normalize negative int index, then use a 1-length slice (rank preserved,
+                # dropped later by reshape)
+                idx = rs % self.shape[i]
+                arg.append((idx, idx + 1))
+                continue
+            s = rs
+            # normalize start to absolute positive bound
+            start = s.start if s.start is not None else 0
+            if start < 0:
+                start = self.shape[i] + start
+            # normalize stop to absolute positive bound
+            stop = s.stop if s.stop is not None else self.shape[i]
+            if stop < 0:
+                stop = self.shape[i] + stop
             # disallow stride
-            assert s.step is None or s.step ==1
-
-            if not isinstance(rs,int):
-                # stop - start, new shape if it is int then remove that dim
-                new_shape.append(arg[-1][1]-arg[-1][0])
+            assert s.step is None or s.step == 1
+            arg.append((start, stop))
+            # stop - start, new shape if it is int then remove that dim
+            new_shape.append(stop - start)
         # add un touched dim
         new_shape+= [self.shape[i] for i in range(len(arg),len(self.shape))]
 
@@ -290,6 +306,7 @@ class Tensor:
     # Fills elements of self tensor with value where mask is True. (pytorch.org)
     def masked_fill_(self,mask,value):
         mask = np.broadcast_to(mask, self.shape)
+        mask = Tensor(mask,dtype=np.bool)
         assert mask.shape==self.shape
         return self.masked_fill.apply(self,mask=mask,value=value)
     
@@ -335,7 +352,7 @@ class Tensor:
         # TODO add bias, reshape bias to [1,-1,1,1].
         return self._conv2d.apply(self,w,**kwargs) if bias is None else \
               self._conv2d.apply(self,w,**kwargs).add(bias.reshape(*[1,-1,1,1]))
-    def logsoftmax(self,dim=-1):
+    def log_softmax(self,dim=-1):
         m = self - self.max(axis=dim,keepdim=True)
         _exp = m.exp()
         return m - (_exp.sum(axis=dim,keepdim=True)).log()

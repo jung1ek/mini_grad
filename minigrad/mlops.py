@@ -88,7 +88,7 @@ class Masked_Fill(Function):
     
     def backward(self, output_grad: LazyBuffer):
         return output_grad.movement_op(MovementOps.MASKED_FILL,(self.mask,0))\
-             if self.need_input_grad[0] else None
+            if self.need_input_grad[0] else None
 
 class Slice(Function):
     def forward(self, x : LazyBuffer,arg=None):

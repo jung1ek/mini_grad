@@ -105,6 +105,12 @@ def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix
     reduce_axes = reduce_axes or []
     code = []
     
+    # contiguous fast path
+    if not reduce_axes and not hasattr(buf, "offset") \
+            and tuple(strides) == gen_stride(shape):
+        code.append(f"int {name}_idx = gid;")
+        return code
+    
     # For reduce operations, we need to use out_shape for gid indexing
     # and shape for the full tensor indexing
     gid_shape = out_shape if (reduce_axes and out_shape) else shape
@@ -126,6 +132,12 @@ def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix
             div *= shape[ax]
         reduce_divs = list(reversed(reduce_divs))
     out_dim = 0
+    # When the reduced output keeps the reduced dims as size-1 (keepdim),
+    # gid_shape has the same length as `shape` and the divs array is aligned
+    # with the source dim indices; the running out_dim counter would then
+    # compress the layout and index divs at the wrong position (which mis-
+    # decomposes gid across a size-1 dim in the middle).
+    keepdim = reduce_axes and out_shape and (len(out_shape) == len(shape))
     for i, d in enumerate(shape):
         if i in reduce_axes:
             ridx = reduce_axes.index(i)
@@ -133,8 +145,9 @@ def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix
                 f"int {prefix}i{i} = ({reduce_var} / {reduce_divs[ridx]}) % {d};"
             )
         else:
+            dij = i if keepdim else out_dim
             code.append(
-                f"int {prefix}i{i} = (gid / {divs[out_dim]}) % {d};"
+                f"int {prefix}i{i} = (gid / {divs[dij]}) % {d};"
             )
             out_dim+=1
 
@@ -157,6 +170,13 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
             
     code = []
     padding = buf.padding if hasattr(buf,"padding") else [(0,0)]*len(shape)
+
+    # contiguous fast path: flat layout matches gid with no padding/broadcast/offset
+    if not reduce_axes and not hasattr(buf, "padding") \
+            and not hasattr(buf, "offset") and not hasattr(buf, "base_offset") \
+            and tuple(strides) == gen_stride(shape):
+        code.append(f"int {name}_idx = gid;")
+        return code
     
     # For reduce operations, we need to use out_shape for gid indexing
     # and shape for the full tensor indexing
@@ -169,7 +189,6 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
         divs.append(div)
         div *= d
     divs = list(reversed(divs))
-    print(name,shape,reduce_axes)
     # reduce divs
     reduce_divs = []
     if reduce_axes:
@@ -180,6 +199,7 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
         reduce_divs = list(reversed(reduce_divs))
     
     out_dim = 0
+    keepdim = reduce_axes and out_shape and (len(out_shape) == len(shape))
     for i, d in enumerate(shape):
         pad_before, pad_after = padding[i]
         if i in reduce_axes:
@@ -187,26 +207,32 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
             code.append(
                 f"int {prefix}i{i} = ({reduce_var} / {reduce_divs[ridx]}) % {d};"
             )
-        else:
-            # compute index for this dimension
-            code.append(
-                f"int {prefix}i{i} = (gid / {divs[out_dim]}) % {d};"
-            )
-            out_dim += 1
-
-        if hasattr(buf,"padding"):
-            # Apply padding logic
-            if pad_before > 0 or pad_after > 0:
-                # Compute shifted index
+            if hasattr(buf,"padding"):
                 code.append(f"int {prefix}i{i}_padded = {prefix}i{i} - {pad_before};")
-                # Validity check
                 code.append(
                     f"bool {prefix}i{i}_valid = ({prefix}i{i}_padded >= 0) && "
-                    f"({prefix}i{i}_padded < {d});"
+                    f"({prefix}i{i}_padded < {d - pad_before - pad_after});"
                 )
-            else:
-                code.append(f"int {prefix}i{i}_padded = {prefix}i{i};")
-                code.append(f"bool {prefix}i{i}_valid = true;")
+        else:
+            # compute index for this dimension
+            dij = i if keepdim else out_dim
+            code.append(
+                f"int {prefix}i{i} = (gid / {divs[dij]}) % {d};"
+            )
+            out_dim += 1
+            if hasattr(buf,"padding"):
+                # Apply padding logic
+                if pad_before > 0 or pad_after > 0:
+                    # Compute shifted index
+                    code.append(f"int {prefix}i{i}_padded = {prefix}i{i} - {pad_before};")
+                    # Validity check; the valid range is the ORIGINAL size
+                    code.append(
+                        f"bool {prefix}i{i}_valid = ({prefix}i{i}_padded >= 0) && "
+                        f"({prefix}i{i}_padded < {d - pad_before - pad_after});"
+                    )
+                else:
+                    code.append(f"int {prefix}i{i}_padded = {prefix}i{i};")
+                    code.append(f"bool {prefix}i{i}_valid = true;")
 
     # Compute final flat index
     if hasattr(buf,"padding"):

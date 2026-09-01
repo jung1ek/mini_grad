@@ -1,7 +1,12 @@
 [project]
 name = "minigrad"
 version = "1.0.0"
-dependencies = ["pytest"]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.2",
+    "pytest",
+    "torch>=2.13.0",
+]
 
 [build-system]
 requires = ["setuptools","wheel"]

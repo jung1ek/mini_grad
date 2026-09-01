@@ -29,8 +29,10 @@ def embedding_test(input_idxs,vocab=100,d_model=512,atol=1e-4,rtol=1e-5):
     torch.manual_seed(1010)
     np.random.seed(1010)
     ne = np.random.randn(vocab,d_model)
+
     te = torch.tensor(ne,requires_grad=True)
     me = Tensor(ne,requires_grad=True)
+    
     ee = nn.Embedding(vocab,d_model)
     ee.embedding = nn.Parameter(me)
     ret = ee(Tensor(input_idxs))
@@ -41,6 +43,9 @@ def embedding_test(input_idxs,vocab=100,d_model=512,atol=1e-4,rtol=1e-5):
     out.square().mean().backward()
 
     compare(te.grad.numpy(),me.grad.numpy())
+
+def loss_test():
+    pass
 
 
 class TestNN(unittest.TestCase):
