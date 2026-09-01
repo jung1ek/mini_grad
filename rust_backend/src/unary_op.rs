@@ -1,99 +1,91 @@
-// reciprocal, relu, sign, log, exp, neg
 use pyo3::prelude::*;
+use numpy::{PyReadonlyArray1, PyArray1, IntoPyArray};
+use rayon::prelude::*;
 
-// mod utils;
-// use utils::utils::{gen_idx, gen_stride};
+const PAR_THRESHOLD: usize = 65536;
 
-#[pyfunction]
-pub fn sign(x: Vec<f32>, stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let flat_stride = gen_stride(&out_shape);
-    for i in 0..flat_shape {
-        let x_idx = gen_idx(i, &flat_stride, &stride, &out_shape);
-        ret[i] = x[x_idx].signum();
-    }
-    return ret
-}
-
-#[pyfunction]
-pub fn log(x: Vec<f32>, stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let flat_stride = gen_stride(&out_shape);
-    for i in 0..flat_shape {
-        let x_idx = gen_idx(i, &flat_stride, &stride, &out_shape);
-        ret[i] = x[x_idx].ln(); // (x.abs + 1).ln
-    }
-    return ret
-}
-
-#[pyfunction]
-pub fn exp(x: Vec<f32>, stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let flat_stride = gen_stride(&out_shape);
-    for i in 0..flat_shape {
-        let x_idx = gen_idx(i, &flat_stride, &stride, &out_shape);
-        ret[i] = x[x_idx].exp();
-    }
-    return ret
-}
-
-#[pyfunction]
-pub fn relu(x: Vec<f32>, stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let flat_stride = gen_stride(&out_shape);
-    for i in 0..flat_shape {
-        let x_idx = gen_idx(i, &flat_stride, &stride, &out_shape);
-        ret[i] = x[x_idx].max(0.0);
-    }
-    return ret
-}
-
-#[pyfunction]
-pub fn neg(x: Vec<f32>, stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let flat_stride = gen_stride(&out_shape);
-    for i in 0..flat_shape {
-        let x_idx = gen_idx(i, &flat_stride, &stride, &out_shape);
-        ret[i] = -x[x_idx];
-    }
-    return ret
-}
-
-#[pyfunction]
-pub fn reciprocal(x: Vec<f32>, stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let flat_stride = gen_stride(&out_shape);
-    for i in 0..flat_shape {
-        let x_idx = gen_idx(i, &flat_stride, &stride, &out_shape);
-        ret[i] = 1.0/x[x_idx];
-    }
-    return ret
-}
-
-// generate the stride of given shape, contiguous view.
-fn gen_stride(shape: &Vec<usize>) -> Vec<usize>{
+fn gen_stride(shape: &[usize]) -> Vec<usize>{
     let ndim = shape.len();
+    if ndim == 0 { return vec![]; }
     let mut stride = vec![1; ndim];
-
     for i in (0..ndim-1).rev() {
         stride[i] = stride[i+1] * shape[i+1];
     }
-    return stride
+    stride
 }
 
-// generate flat idx -> multi-dim idx -> flat idx
-fn gen_idx(g_idx:usize,flat_stride:&Vec<usize>,stride:&Vec<usize>,shape:&Vec<usize>)->usize{
-    let ndim = shape.len();
-    let mut idx = 0;
-    for i in 0..ndim {
-        let d_idx = (g_idx / flat_stride[i]) % shape[i];
-        idx += d_idx * stride[i];
+fn unary_op<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray1<'py, f32>,
+    stride: Vec<usize>,
+    out_shape: Vec<usize>,
+    op: fn(f32) -> f32,
+) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    let flat_shape = out_shape.iter().product();
+    let x = x.as_slice()?;
+
+    let mut ret = vec![0.; flat_shape];
+
+    let flat_stride = gen_stride(&out_shape);
+    if stride == flat_stride {
+        // contiguous fast path
+        if flat_shape >= PAR_THRESHOLD {
+            ret.par_iter_mut().enumerate().for_each(|(i, r)| *r = op(x[i]));
+        } else {
+            for i in 0..flat_shape { ret[i] = op(x[i]); }
+        }
+        return Ok(ret.into_pyarray(py));
     }
-    return idx
+
+    let ndim = out_shape.len();
+    if flat_shape >= PAR_THRESHOLD {
+        ret.par_iter_mut().enumerate().for_each(|(i, r)| {
+            let mut x_idx = 0;
+            for k in 0..ndim {
+                let idx = (i / flat_stride[k]) % out_shape[k];
+                x_idx += idx * stride[k];
+            }
+            *r = op(x[x_idx]);
+        });
+    } else {
+        for i in 0..flat_shape {
+            let mut x_idx = 0;
+            for k in 0..ndim {
+                let idx = (i / flat_stride[k]) % out_shape[k];
+                x_idx += idx * stride[k];
+            }
+            ret[i] = op(x[x_idx]);
+        }
+    }
+    Ok(ret.into_pyarray(py))
+}
+
+#[pyfunction]
+pub fn sign<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| v.signum())
+}
+
+#[pyfunction]
+pub fn log<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| v.ln())
+}
+
+#[pyfunction]
+pub fn exp<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| v.exp())
+}
+
+#[pyfunction]
+pub fn relu<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| v.max(0.0))
+}
+
+#[pyfunction]
+pub fn neg<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| -v)
+}
+
+#[pyfunction]
+pub fn reciprocal<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| 1.0 / v)
 }

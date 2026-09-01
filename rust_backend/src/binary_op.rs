@@ -1,153 +1,99 @@
 use pyo3::prelude::*;
+use numpy::{PyReadonlyArray1, PyArray1, IntoPyArray};
+use rayon::prelude::*;
 
-// add, mul, div, pow, cmpeq
-#[pyfunction]
-pub fn add(x: Vec<f32>, y: Vec<f32>, x_stride: Vec<usize>, 
-        y_stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
+const PAR_THRESHOLD: usize = 65536;
+
+fn gen_stride(shape: &[usize]) -> Vec<usize>{
+    let ndim = shape.len();
+    if ndim == 0 { return vec![]; }
+    let mut stride = vec![1; ndim];
+    for i in (0..ndim-1).rev() {
+        stride[i] = stride[i+1] * shape[i+1];
+    }
+    stride
+}
+
+fn binary_op<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray1<'py, f32>,
+    y: PyReadonlyArray1<'py, f32>,
+    x_stride: Vec<usize>,
+    y_stride: Vec<usize>,
+    out_shape: Vec<usize>,
+    op: fn(f32, f32) -> f32,
+) -> PyResult<Bound<'py, PyArray1<f32>>> {
     let flat_shape: usize = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
     let ndim = out_shape.len();
+    let x = x.as_slice()?;
+    let y = y.as_slice()?;
 
-    let mut flat_stride = vec![1; ndim];
-    for k in (0..ndim-1).rev(){
-        flat_stride[k] = flat_stride[k+1] * out_shape[k+1];
-    }
+    let mut ret = vec![0.; flat_shape];
 
-    for i in 0..flat_shape{
-        let mut x_idx = 0;
-        let mut y_idx = 0;
-        for j in 0..ndim{
-            // flat idx to multi-dim idx
-            let idx = (i / flat_stride[j]) % out_shape[j];
-            x_idx += idx * x_stride[j];
-            y_idx += idx * y_stride[j];
+    let cs = gen_stride(&out_shape);
+    if x_stride == cs && y_stride == cs {
+        // contiguous fast path
+        if flat_shape >= PAR_THRESHOLD {
+            ret.par_iter_mut().enumerate().for_each(|(i, r)| *r = op(x[i], y[i]));
+        } else {
+            for i in 0..flat_shape { ret[i] = op(x[i], y[i]); }
         }
-        ret[i] = x[x_idx] + y[y_idx];
+        return Ok(ret.into_pyarray(py));
     }
-    return ret;
+
+    let flat_stride = cs;
+    if flat_shape >= PAR_THRESHOLD {
+        ret.par_iter_mut().enumerate().for_each(|(i, r)| {
+            let mut x_idx = 0;
+            let mut y_idx = 0;
+            for j in 0..ndim {
+                let idx = (i / flat_stride[j]) % out_shape[j];
+                x_idx += idx * x_stride[j];
+                y_idx += idx * y_stride[j];
+            }
+            *r = op(x[x_idx], y[y_idx]);
+        });
+    } else {
+        for i in 0..flat_shape {
+            let mut x_idx = 0;
+            let mut y_idx = 0;
+            for j in 0..ndim {
+                let idx = (i / flat_stride[j]) % out_shape[j];
+                x_idx += idx * x_stride[j];
+                y_idx += idx * y_stride[j];
+            }
+            ret[i] = op(x[x_idx], y[y_idx]);
+        }
+    }
+    Ok(ret.into_pyarray(py))
 }
 
 #[pyfunction]
-pub fn mul(x: Vec<f32>, y: Vec<f32>, x_stride: Vec<usize>,
-        y_stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape: usize = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let ndim = out_shape.len();
-
-    let mut flat_stride = vec![1; ndim];
-    for k in (0..ndim-1).rev(){
-        flat_stride[k] = flat_stride[k+1] * out_shape[k+1];
-    }
-
-    for i in 0..flat_shape{
-        let mut x_idx = 0;
-        let mut y_idx = 0;
-        for j in 0..ndim{
-            let idx = (i / flat_stride[j]) % out_shape[j];
-            x_idx += idx * x_stride[j];
-            y_idx += idx * y_stride[j];
-        }
-        ret[i] = x[x_idx] * y[y_idx];
-    }
-    return ret;
+pub fn add<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, y: PyReadonlyArray1<'py, f32>, x_stride: Vec<usize>, y_stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    binary_op(py, x, y, x_stride, y_stride, out_shape, |a, b| a + b)
 }
 
 #[pyfunction]
-pub fn div(x: Vec<f32>, y: Vec<f32>, x_stride: Vec<usize>,
-        y_stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape: usize = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let ndim = out_shape.len();
-
-    let mut flat_stride = vec![1; ndim];
-    for k in (0..ndim-1).rev(){
-        flat_stride[k] = flat_stride[k+1] * out_shape[k+1];
-    }
-
-    for i in 0..flat_shape{
-        let mut x_idx = 0;
-        let mut y_idx = 0;
-        for j in 0..ndim{
-            let idx = (i / flat_stride[j]) % out_shape[j];
-            x_idx += idx * x_stride[j];
-            y_idx += idx * y_stride[j];
-        }
-        ret[i] = x[x_idx] / y[y_idx];
-    }
-    return ret;
+pub fn mul<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, y: PyReadonlyArray1<'py, f32>, x_stride: Vec<usize>, y_stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    binary_op(py, x, y, x_stride, y_stride, out_shape, |a, b| a * b)
 }
 
 #[pyfunction]
-pub fn pow(x: Vec<f32>, y: Vec<f32>, x_stride: Vec<usize>,
-        y_stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape: usize = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let ndim = out_shape.len();
-
-    let mut flat_stride = vec![1; ndim];
-    for k in (0..ndim-1).rev(){
-        flat_stride[k] = flat_stride[k+1] * out_shape[k+1];
-    }
-
-    for i in 0..flat_shape{
-        let mut x_idx = 0;
-        let mut y_idx = 0;
-        for j in 0..ndim{
-            let idx = (i / flat_stride[j]) % out_shape[j];
-            x_idx += idx * x_stride[j];
-            y_idx += idx * y_stride[j];
-        }
-        ret[i] = x[x_idx].powf(y[y_idx]);
-    }
-    return ret;
+pub fn div<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, y: PyReadonlyArray1<'py, f32>, x_stride: Vec<usize>, y_stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    binary_op(py, x, y, x_stride, y_stride, out_shape, |a, b| a / b)
 }
 
 #[pyfunction]
-pub fn sub(x: Vec<f32>, y: Vec<f32>, x_stride: Vec<usize>,
-        y_stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape: usize = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let ndim = out_shape.len();
-
-    let mut flat_stride = vec![1; ndim];
-    for k in (0..ndim-1).rev(){
-        flat_stride[k] = flat_stride[k+1] * out_shape[k+1];
-    }
-
-    for i in 0..flat_shape{
-        let mut x_idx = 0;
-        let mut y_idx = 0;
-        for j in 0..ndim{
-            let idx = (i / flat_stride[j]) % out_shape[j];
-            x_idx += idx * x_stride[j];
-            y_idx += idx * y_stride[j];
-        }
-        ret[i] = x[x_idx] - y[y_idx];
-    }
-    return ret;
+pub fn sub<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, y: PyReadonlyArray1<'py, f32>, x_stride: Vec<usize>, y_stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    binary_op(py, x, y, x_stride, y_stride, out_shape, |a, b| a - b)
 }
 
 #[pyfunction]
-pub fn cmpeq(x: Vec<f32>, y: Vec<f32>, x_stride: Vec<usize>,
-        y_stride: Vec<usize>, out_shape: Vec<usize>)-> Vec<f32>{
-    let flat_shape: usize = out_shape.iter().product();
-    let mut ret = vec![0.; flat_shape];
-    let ndim = out_shape.len();
+pub fn pow<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, y: PyReadonlyArray1<'py, f32>, x_stride: Vec<usize>, y_stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    binary_op(py, x, y, x_stride, y_stride, out_shape, |a, b| a.powf(b))
+}
 
-    let mut flat_stride = vec![1; ndim];
-    for k in (0..ndim-1).rev(){
-        flat_stride[k] = flat_stride[k+1] * out_shape[k+1];
-    }
-
-    for i in 0..flat_shape{
-        let mut x_idx = 0;
-        let mut y_idx = 0;
-        for j in 0..ndim{
-            let idx = (i / flat_stride[j]) % out_shape[j];
-            x_idx += idx * x_stride[j];
-            y_idx += idx * y_stride[j];
-        }
-        ret[i] = if x[x_idx] == y[y_idx] {1.0} else {0.0};
-    }
-    return ret;
+#[pyfunction]
+pub fn cmpeq<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, y: PyReadonlyArray1<'py, f32>, x_stride: Vec<usize>, y_stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    binary_op(py, x, y, x_stride, y_stride, out_shape, |a, b| if a == b { 1.0 } else { 0.0 })
 }
