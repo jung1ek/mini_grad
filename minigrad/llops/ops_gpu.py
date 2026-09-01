@@ -180,7 +180,7 @@ class GPUBuffer(ExplicitExecAST):
             # ---------------- Broadcast ----------------
             if x.op == MovementOps.EXPAND:
                 buf = src[0][1]
-                if buf.name.startswith("t"):
+                if buf.name.startswith("t") or hasattr(buf, "padding"):
                     raise NeedRealize(x.src[0])
                 snapshot(buf)
                 buf.stride = stride_broadcast(buf.shape, x.arg, buf.stride)
@@ -190,6 +190,8 @@ class GPUBuffer(ExplicitExecAST):
             # ---------------- Reshape ----------------
             if x.op == MovementOps.RESHAPE:
                 buf = src[0][1]
+                if hasattr(buf, "padding"):
+                    raise NeedRealize(x.src[0])
                 snapshot(buf)
                 if not is_contiguous(buf.shape, buf.stride):
                     if len(x.arg) != len(buf.stride):
@@ -201,6 +203,15 @@ class GPUBuffer(ExplicitExecAST):
 
             if x.op == MovementOps.PERMUTE:
                 buf = src[0][1]
+                if hasattr(buf, "padding"):
+                    raise NeedRealize(x.src[0])
+                # A permute fused directly on an in-kernel expression reorders
+                # the output relative to the leaf inputs; the elementwise index
+                # generator reads leaves by their own shape/strides, so the
+                # rearrangement is silently dropped. Materialize the source so
+                # the permute is applied to a real buffer instead.
+                if buf.name.startswith("t"):
+                    raise NeedRealize(x.src[0])
                 snapshot(buf)
                 order = x.arg
                 buf.stride = tuple(buf.stride[o] for o in order)
@@ -224,38 +235,48 @@ class GPUBuffer(ExplicitExecAST):
                 if buf.name.startswith("t"):
                     raise NeedRealize(x.src[0])
                 snapshot(buf)
-                if not hasattr(buf, "offset"):
-                    buf.offset = [0] * len(buf.shape)
+                # The pad shift is applied in gen_index_with_padding via
+                # `i{i}_padded = i{i} - pad_before`; the OOB region reads 0.0f.
+                # Do NOT also decrement buf.offset/base_offset here, otherwise the
+                # pad_before shift would be applied twice (off-by-one per dim).
                 buf.padding = x.arg
-                for i, (b, a) in enumerate(x.arg):
-                    buf.offset[i] -= b
-                    buf.shape = tuple(
-                        buf.shape[j] + b + a if j == i else buf.shape[j]
-                        for j in range(len(buf.shape))
-                    )
-                buf.base_offset = sum(buf.offset[i] * buf.stride[i] for i
-                                      in range(len(buf.offset)))
+                buf.shape = tuple(
+                    buf.shape[j] + b + a for j, (b, a) in enumerate(x.arg)
+                )
                 return f"{buf.name}_val", buf
 
             if x.op == MovementOps.FLIP:
                 buf = src[0][1]
+                if hasattr(buf, "padding") or buf.name.startswith("t"):
+                    raise NeedRealize(x.src[0])
                 snapshot(buf)
                 axes = x.arg
                 if not hasattr(buf, "offset"):
                     buf.offset = [0] * len(buf.shape)
-                stride = list(buf.stride)
-                offset = buf.offset
+                    buf.base_offset = 0
+                # accumulate positive element offsets for the flipped dims
                 for ax in axes:
-                    stride[ax] *= -1
-                    offset[ax] += buf.shape[ax] - 1
-                buf.stride = tuple(stride)
-                buf.offset = offset
+                    buf.offset[ax] = buf.offset[ax] + buf.shape[ax] - 1
+                # constant offset must use the ORIGINAL (pre-flip) strides so it
+                # composes correctly with the negative strides that follow.
                 buf.base_offset = sum(buf.offset[i] * buf.stride[i] for i
                                       in range(len(buf.offset)))
+                stride = list(buf.stride)
+                for ax in axes:
+                    stride[ax] *= -1
+                buf.stride = tuple(stride)
                 return src[0][0], buf
 
             if x.op == MovementOps.STRIDED:
                 buf = src[0][1]
+                if hasattr(buf, "padding"):
+                    raise NeedRealize(x.src[0])
+                # STRIDED (used for conv im2col) bakes the target-space strides
+                # from the logical shape, assuming a contiguous source. A
+                # non-contiguous source (e.g. a permuted/reshaped view feeding
+                # the weight-gradient conv) must be materialized first.
+                if not is_contiguous(buf.shape, buf.stride):
+                    raise NeedRealize(x.src[0])
                 snapshot(buf)
                 # STRIDED strides are already expressed in element units; do not
                 # multiply by itemsize (buffers are __global float*).

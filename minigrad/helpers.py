@@ -236,13 +236,14 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
 
     # Compute final flat index
     if hasattr(buf,"padding"):
-        expr_terms = [f"{prefix}i{i}_padded*{strides[i]}" for i in range(len(shape))]
+        ivar = [f"{prefix}i{i}_padded" for i in range(len(shape))]
     else:
-        expr_terms = [f"{prefix}i{i}*{strides[i]}" for i in range(len(shape))]
-    if hasattr(buf, "offset"):
-        # expr_terms += [f"{buf.offset[i]}*{strides[i]}" for i in range(len(shape))]
-        expr_terms += [f"{buf.base_offset}"]
-    expr = " + ".join(expr_terms)
+        ivar = [f"{prefix}i{i}" for i in range(len(shape))]
+    # The offset constant is precomputed in buf.base_offset using the ORIGINAL
+    # (positive) strides, so it composes correctly with negative (flip) strides.
+    expr_terms = [f"{ivar[i]}*{strides[i]}" for i in range(len(shape))]
+    base = getattr(buf, "base_offset", 0)
+    expr = " + ".join(expr_terms) + (f" + {base}" if base else "")
 
     # import math
     # if len(shape) == 0 or math.prod(shape) == 1:
@@ -289,14 +290,19 @@ def replace_node(node, target, replacement):
         return replacement
     if not hasattr(node, "src"):
         return node
-    # Handle LazyBuffer sources
-    if hasattr(node, "src") and len(node.src) > 0 and hasattr(node.src[0], "op"):
-        new_src = tuple([
-            type(s)(s.shape,s.device,s.op_type,replace_node\
-                    (s.op, target, replacement))for s in node.src])
-    else:
-        # Handle direct LazyOp sources
-        new_src = tuple([
-            replace_node(s, target, replacement) for s in node.src
-        ])
-    return LazyOp(node.op, new_src, arg=node.arg)
+    # A realized intermediate is a leaf: its op subtree was freed (lazy.py
+    # deletes .op after realization), so there is nothing below it to replace.
+    if getattr(node, "realized", None) is not None:
+        return node
+    new_src = []
+    for s in node.src:
+        if getattr(s, "realized", None) is not None:
+            # keep realized buffers untouched (leaf-safe) rather than recursing
+            # into a freed .op graph.
+            new_src.append(s)
+        elif hasattr(s, "op"):
+            new_src.append(type(s)(s.shape, s.device, s.op_type,
+                                   replace_node(s.op, target, replacement)))
+        else:
+            new_src.append(replace_node(s, target, replacement))
+    return LazyOp(node.op, tuple(new_src), arg=node.arg)

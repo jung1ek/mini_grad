@@ -10,4 +10,5 @@ rust_backend/Cargo.lock
 minigrad/__pycache__
 gpt_2.py
 data
-minigrad/models/__pycache__/tests/__pycache__/
+minigrad/models/__pycache__/
+tests/__pycache__/

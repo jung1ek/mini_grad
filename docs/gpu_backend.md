@@ -76,9 +76,9 @@ Some movement ops need more than `shape`/`stride` to describe the view. They att
 
 | Attribute | Set by | Meaning |
 |---|---|---|
-| `offset` | SHRINK, PAD, FLIP | per-dim start offset (in elements) |
-| `base_offset` | SHRINK, PAD, FLIP | flat element offset = `Σ offset[i] * stride[i]` |
-| `padding` | PAD | per-dim `(before, after)` padding amounts |
+| `offset` | SHRINK, FLIP | per-dim start offset (in elements) |
+| `base_offset` | SHRINK, FLIP | flat element offset = `Σ offset[i] * stride[i]`, computed with the **original** (pre-flip) strides |
+| `padding` | PAD | per-dim `(before, after)` padding amounts; index shift applied in `gen_index_with_padding` (`i{i}_padded`), never in `offset` |
 
 `gen_index_with_padding` (in `helpers.py`) reads these to emit per-buffer index/validity code.
 
@@ -137,21 +137,25 @@ stale strides — producing wrong indices (e.g. the `a.sum(0).square().sum()` ba
 | `UnaryOps` | `float tN = <prefix>a<suffix>;` | `OPFN`/`OPFN_SUFFIX` prefix/suffix pair (e.g. `RECIPROCAL` → `1.0f/`, `RELU` → `max(0.0f,)`) |
 | `ReduceOps` | accumulate into `acc` inside `for (r...)` loop | one reduce per kernel only; `reduce_size` governs loop count |
 | `EXPAND` | set stride 0 on broadcast axes | raises `NeedRealize` if the source is a *computed* intermediate (see below) |
-| `RESHAPE` | recompute `stride = gen_stride(new_shape)` | raises `NeedRealize` for a non-contiguous, dim-changing reshape |
-| `PERMUTE` | reorder `stride`/`shape` by `order` | returns a tuple, not a list |
+| `RESHAPE` | recompute `stride = gen_stride(new_shape)` | raises `NeedRealize` for a padded source or a non-contiguous, dim-changing reshape |
+| `PERMUTE` | reorder `stride`/`shape` by `order` | raises `NeedRealize` if the source is a *computed* intermediate (see below) |
 | `SHRINK` | shrink `shape`, shift `offset`, recompute `base_offset` | |
-| `PAD` | add `padding`, negative `offset`, recompute `base_offset` | produces `buf_name_val` (0 outside valid region) |
-| `FLIP` | negate stride on flipped axes, adjust `offset` | |
-| `STRIDED` | set `stride`/`shape` from `(size, stride)` pairs | strides are **element** units, never × itemsize |
+| `PAD` | add `padding`, grow `shape` | shift/offset/base_offset are **not** touched: `gen_index_with_padding` subtracts `pad_before` when forming the index (`i{i}_padded`), so mutating offset would apply the shift twice. Produces `buf_name_val` (0 outside valid region) |
+| `FLIP` | negate stride on flipped axes, adjust `offset` | raises `NeedRealize` for a padded or computed-intermediate source |
+| `STRIDED` | set `stride`/`shape` from `(size, stride)` pairs | im2col strides assume contiguous source → realigns shape/strides only in **element** units, never × itemsize; raises `NeedRealize` if the source is non-contiguous (e.g. a permuted view feeding the weight-gradient conv) |
 | `FROMCPU` | upload `np.ndarray` into a fresh `aN` buffer | leaf |
 
-### EXPAND of a computed intermediate
+### EXPAND/PERMUTE/FLIP of a computed intermediate
 
-`EXPAND` changes indexing by setting a stride to 0. That only works when the source is a **loaded leaf**
-whose metadata the kernel index generation can read. If the source is a *computed* intermediate (a temp
-buffer `tN` that holds an expression, not a device buffer), the broadcast cannot be expressed, so the
-code raises `NeedRealize` to materialize the source into its own buffer first. Without this split, the
-expand silently compiled to an elementwise copy and broadcast gradients were wrong.
+`EXPAND` (and `PERMUTE`, `FLIP`) change how an *in-kernel expression* is indexed. That only works when the
+source is a **loaded leaf** whose metadata the kernel index generation can read. If the source is a computed
+intermediate (a temp buffer `tN` holding an expression, not a device buffer), the expression's leaves are
+indexed by their own shape/strides and the rearrangement is silently dropped (e.g. a permute applied to a
+`sigmoid(a*c)` output would read the leaves at unpermuted positions, producing garbage). The affected
+branches raise `NeedRealize` to materialize the source into its own buffer first. Without this split:
+- an expand fused on a shared expression compiled to an elementwise copy and broadcast gradients were wrong,
+- a permute fused on a binary result (the `grad_output_dw` transpose feeding the weight-gradient conv)
+  read the leaves at the wrong positions and `dw` was wrong for `batch > 1`.
 
 ---
 
@@ -215,8 +219,15 @@ while True:
 off and materialized (via `toCPU` → `FROMCPU`) before the surrounding elementwise kernel runs. This is
 why elementwise-after-reduce is impossible inside a single kernel.
 
-**`NeedRealize`:** raised when a `RESHAPE`/`EXPAND` needs a source materialized first. The guard
-`if sub.realized is not None: raise` prevents infinite loops (the same node being re-realized forever).
+**`NeedRealize`:** raised when a `RESHAPE`/`EXPAND`/`PERMUTE`/`FLIP`/`STRIDED` needs a source
+materialized first. The guard `if sub.realized is not None: raise` prevents infinite loops (the same
+node being re-realized forever).
+
+**`replace_node` and realized leaves:** `realize()` frees an intermediate's op subtree (`lazy.py` deletes
+`.op`/`.children` after materializing). A `FROMCPU` replacement can therefore sit on a node that *was*
+realized during forward (e.g. the saved output of `exp` used in backward). `replace_node` now treats any
+source with a `realized` object as a leaf and keeps it untouched, instead of recursing into a freed `.op`
+graph (which raised `AttributeError: 'LazyBuffer' object has no attribute 'op'`).
 
 ---
 
