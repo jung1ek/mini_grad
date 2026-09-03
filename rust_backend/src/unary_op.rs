@@ -62,7 +62,9 @@ fn unary_op<'py>(
 
 #[pyfunction]
 pub fn sign<'py>(py: Python<'py>, x: PyReadonlyArray1<'py, f32>, stride: Vec<usize>, out_shape: Vec<usize>) -> PyResult<Bound<'py, PyArray1<f32>>> {
-    unary_op(py, x, stride, out_shape, |v| v.signum())
+    unary_op(py, x, stride, out_shape, |v| {
+        if v == 0.0 { 0.0 } else { v.signum() }
+    })
 }
 
 #[pyfunction]
