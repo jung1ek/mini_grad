@@ -4,13 +4,17 @@ version = "1.0.0"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.5.2",
-    "pytest",
-    "torch>=2.13.0",
+    "pip>=26.2.1",
+    "pyopencl>=2026.1.4",
+    "tqdm>=4.70.0",
 ]
 
 [build-system]
 requires = ["setuptools","wheel"]
 build-backend = "setuptools.build_meta"
+
+[dependency-groups]
+dev = ["pytest", "torch>=2.13.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]
