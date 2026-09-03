@@ -101,14 +101,14 @@ def stride_broadcast(orig_shape, target_shape, orig_stride):
                              f"{orig_stride} -> broadcasted shape {target_shape}")
     return tuple(out)
 
-def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix="",out_shape=None):
+def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix="",out_shape=None,gid_var="gid"):
     reduce_axes = reduce_axes or []
     code = []
     
     # contiguous fast path
     if not reduce_axes and not hasattr(buf, "offset") \
             and tuple(strides) == gen_stride(shape):
-        code.append(f"int {name}_idx = gid;")
+        code.append(f"int {name}_idx = {gid_var};")
         return code
     
     # For reduce operations, we need to use out_shape for gid indexing
@@ -147,7 +147,7 @@ def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix
         else:
             dij = i if keepdim else out_dim
             code.append(
-                f"int {prefix}i{i} = (gid / {divs[dij]}) % {d};"
+                f"int {prefix}i{i} = ({gid_var} / {divs[dij]}) % {d};"
             )
             out_dim+=1
 
@@ -159,7 +159,7 @@ def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix
     return code
 
 def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_var="r",
-                           prefix="", out_shape=None):
+                           prefix="", out_shape=None, gid_var="gid"):
     """
     Generate C-like indexing code for a tensor, with optional reduction axes
     and optional padding (out-of-bounds values return 0.0f).
@@ -175,7 +175,7 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
     if not reduce_axes and not hasattr(buf, "padding") \
             and not hasattr(buf, "offset") and not hasattr(buf, "base_offset") \
             and tuple(strides) == gen_stride(shape):
-        code.append(f"int {name}_idx = gid;")
+        code.append(f"int {name}_idx = {gid_var};")
         return code
     
     # For reduce operations, we need to use out_shape for gid indexing
@@ -217,7 +217,7 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
             # compute index for this dimension
             dij = i if keepdim else out_dim
             code.append(
-                f"int {prefix}i{i} = (gid / {divs[dij]}) % {d};"
+                f"int {prefix}i{i} = ({gid_var} / {divs[dij]}) % {d};"
             )
             out_dim += 1
             if hasattr(buf,"padding"):
