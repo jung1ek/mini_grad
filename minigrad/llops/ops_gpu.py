@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, math
+import os, math, weakref
 import pyopencl as cl
 import numpy as np
 from typing import Optional
@@ -10,6 +10,10 @@ from minigrad.helpers import (gen_index_with_padding, gen_stride,
                               is_contiguous, stride_broadcast)
 from minigrad.helpers import find_reduce, replace_node
 CL_DEVICE = int(os.getenv("CL_DEVICE", "0"))
+# Reduces whose flattened range is larger than this are run as a two-stage
+# parallel reduce (partial accumulation across work-items + a small combine),
+# instead of a serial single-work-item loop.
+CHUNK_THRESH = 8192
 
 class CL:
     ctx: Optional[cl.Context] = None
@@ -69,11 +73,31 @@ class GPUBuffer(ExplicitExecAST):
     def __repr__(self):
         return f"<GPUBuffer shape={self.shape}>"
 
+    # Cache uploaded numpy leaves by ndarray identity so a training loop that
+    # re-uploads the SAME input/weight array stops paying the H2D copy. The
+    # weakref key means the device buffer is released when the numpy array is
+    # garbage collected; callers that mutate an array in place after upload
+    # will read the stale cached copy (set MINIGRAD_NOCACHE=1 to disable).
+    _leaf_cache = weakref.WeakKeyDictionary()
+
     @staticmethod
     def fromCPU(x: np.ndarray):
+        no_cache = os.getenv("MINIGRAD_NOCACHE", "0") == "1"
+        if not no_cache:
+            try:
+                cached = GPUBuffer._leaf_cache.get(x, None)
+            except TypeError:  # non-weakrefable array
+                cached = None
+            if cached is not None:
+                return GPUBuffer(x.shape, gen_stride(x.shape), "a", cached)
         x = x.astype(np.float32)
         buf = cl.Buffer(CL().ctx, cl.mem_flags.READ_ONLY |\
                         cl.mem_flags.COPY_HOST_PTR,hostbuf=x.ravel())
+        if not no_cache:
+            try:
+                GPUBuffer._leaf_cache[x] = buf
+            except TypeError:
+                pass
         name = f"a{GPUBuffer.load_id}"
         GPUBuffer.load_id += 1
         return GPUBuffer(x.shape, gen_stride(x.shape), name, buf)
@@ -94,9 +118,27 @@ class GPUBuffer(ExplicitExecAST):
         # Build the fused kernel state (instance-local; no shared class state).
         kb = KernelBuilder()
         cls.tmp_id = 0
-        cls.realized_id = 0
         buffers = {}
         cl_buffers = []
+        # Per-kernel slot names (a0, a1, ...) are assigned by position of each
+        # distinct device buffer instead of using the global monotonic load ids.
+        # The kernel source then depends only on the op structure + shapes, so
+        # CL.get_kernel's dict cache (keyed by source text) hits on repeated
+        # ops instead of re-JITting a cl.Program every realize (~35ms/call).
+        slot_map = {}
+        slot_by_obj = {}
+
+        def register(buf):
+            key = id(buf.buf)
+            s = slot_map.get(key)
+            if s is None:
+                s = f"a{len(cl_buffers)}"
+                slot_map[key] = s
+                kb.params.append(s)
+                buffers[s] = buf
+                cl_buffers.append(buf.buf)
+            slot_by_obj[id(buf)] = s
+            return s
 
         # snapshot mutable src-buffer metadata so we can restore after the kernel,
         # because movement ops mutate the shared load buffers in place.
@@ -115,20 +157,13 @@ class GPUBuffer(ExplicitExecAST):
                 # detect leaf
                 if x.op_type == LoadOps:
                     buf = x.realize()
-                    if buf.name not in buffers:
-                        kb.params.append(buf.name)
-                        buffers[buf.name] = buf
-                        cl_buffers.append(buf.buf)
-                    return f"{buf.name}[{buf.name}_idx]", buf
+                    s = register(buf)
+                    return f"{s}[{s}_idx]", buf
                 if x.realized is not None:
                     src = x.realized
-                    buf = GPUBuffer(src.shape, src.stride,
-                                    f"r{cls.realized_id}", src.buf)
-                    cls.realized_id += 1
-                    kb.params.append(buf.name)
-                    buffers[buf.name] = buf
-                    cl_buffers.append(buf.buf)
-                    return f"{buf.name}[{buf.name}_idx]", buf
+                    buf = GPUBuffer(src.shape, src.stride, "r", src.buf)
+                    s = register(buf)
+                    return f"{s}[{s}_idx]", buf
                 # continue recursion into the realized subtree
                 return walk(x.op)
             assert type(x) == LazyOp
@@ -243,7 +278,12 @@ class GPUBuffer(ExplicitExecAST):
                 buf.shape = tuple(
                     buf.shape[j] + b + a for j, (b, a) in enumerate(x.arg)
                 )
-                return f"{buf.name}_val", buf
+                # The returned value references the buffer by its per-kernel SLOT
+                # name (matches the `{name}_val` decl emitted by
+                # gen_index_with_padding, where name == slot).
+                slot = slot_by_obj.get(id(buf))
+                assert slot is not None
+                return f"{slot}_val", buf
 
             if x.op == MovementOps.FLIP:
                 buf = src[0][1]
@@ -285,12 +325,16 @@ class GPUBuffer(ExplicitExecAST):
                 return src[0][0], buf
 
             if x.op == LoadOps.FROMCPU:
-                buf = cls.fromCPU(x.arg)
-                if buf.name not in buffers:
-                    kb.params.append(buf.name)
-                    buffers[buf.name] = buf
-                    cl_buffers.append(buf.buf)
-                return f"{buf.name}[{buf.name}_idx]", buf
+                arg = x.arg
+                if isinstance(arg, GPUBuffer):
+                    # on-device embed: a schedule split output (an already
+                    # realized device buffer) is reused directly, skipping the
+                    # toCPU()/FROMCPU() host round-trip.
+                    s = register(arg)
+                    return f"{s}[{s}_idx]", arg
+                buf = cls.fromCPU(arg)
+                s = register(buf)
+                return f"{s}[{s}_idx]", buf
 
             raise NotImplementedError(x.op)
 
@@ -308,22 +352,45 @@ class GPUBuffer(ExplicitExecAST):
 
         try:
             out_var, _ = walk(ast)
-            if kb.reduce_size == 0:
-                kb.expr.append(f"out[gid] = {out_var};")
+            out_size = math.prod(out_shape)
+            # ---- two-stage parallel reduce for large reduce ranges ----
+            nchunks = 0
+            if kb.reduce_size > CHUNK_THRESH:
+                nchunks = cls._pick_chunks(out_size, kb.reduce_size)
 
-            out_buf = cl.Buffer(CL().ctx, cl.mem_flags.WRITE_ONLY,
-                                4 * math.prod(out_shape))
+            # READ_WRITE: intermediate outputs may be embedded (on-device) as
+            # inputs of a following schedule pass and read back.
+            out_buf = cl.Buffer(CL().ctx, cl.mem_flags.READ_WRITE,
+                                4 * out_size)
 
-            src = kb.build_kernal(out_shape, buffers)
-            kernel = CL.get_kernel(src)
-            # set kernel arguments: input buffers then out buffer.
-            for i, b in enumerate(cl_buffers):
-                kernel.set_arg(i, b)
-            kernel.set_arg(len(cl_buffers), out_buf)
-            size = math.prod(out_shape)
-            local = min(256, size)
-            global_size = ((size + local - 1) // local) * local
-            cl.enqueue_nd_range_kernel(CL().queue, kernel, (global_size,), (local,))
+            if nchunks > 0:
+                chunk_size = (kb.reduce_size + nchunks - 1) // nchunks
+                partial = cl.Buffer(CL().ctx, cl.mem_flags.READ_WRITE,
+                                    4 * out_size * nchunks)
+                src = kb.build_chunked_reduce(out_shape, nchunks, chunk_size,
+                                              buffers)
+                kernel = CL.get_kernel(src)
+                for i, b in enumerate(cl_buffers):
+                    kernel.set_arg(i, b)
+                kernel.set_arg(len(cl_buffers), partial)
+                size = out_size * nchunks
+                cls._launch(kernel, size)
+
+                # pass 2: combine the <= nchunks partials per output element.
+                csrc = cls._combine_src(out_size, nchunks, kb.reduce_op)
+                ckernel = CL.get_kernel(csrc)
+                ckernel.set_arg(0, partial)
+                ckernel.set_arg(1, out_buf)
+                cls._launch(ckernel, out_size)
+            else:
+                if kb.reduce_size == 0:
+                    kb.expr.append(f"out[gid] = {out_var};")
+                src = kb.build_kernal(out_shape, buffers)
+                kernel = CL.get_kernel(src)
+                for i, b in enumerate(cl_buffers):
+                    kernel.set_arg(i, b)
+                kernel.set_arg(len(cl_buffers), out_buf)
+                cls._launch(kernel, out_size)
         except NeedRealize:
             # a later node requested re-materialization; restore the src-buffer
             # metadata we already mutated so the caller re-walks from a clean slate.
@@ -332,6 +399,42 @@ class GPUBuffer(ExplicitExecAST):
         restore()
         return GPUBuffer(out_shape, gen_stride(out_shape), "out", out_buf)
 
+    @staticmethod
+    def _launch(kernel, size):
+        local = min(256, size)
+        global_size = ((size + local - 1) // local) * local
+        cl.enqueue_nd_range_kernel(CL().queue, kernel, (global_size,), (local,))
+
+    @staticmethod
+    def _pick_chunks(out_size, reduce_size):
+        # choose the number of parallel slices so each work-item accumulates
+        # ~CHUNK_TARGET elements, capped to keep the partial buffer + grid sane.
+        CHUNK_TARGET = 4096
+        nchunks = max(2, (reduce_size + CHUNK_TARGET - 1) // CHUNK_TARGET)
+        nchunks = min(nchunks, 128)
+        if out_size * nchunks > (1 << 22):
+            nchunks = max(2, (1 << 22) // out_size)
+        if nchunks <= 1 or out_size * nchunks > (1 << 22):
+            return 0
+        return nchunks
+
+    @staticmethod
+    def _combine_src(out_size, nchunks, reduce_op):
+        if reduce_op == ReduceOps.MAX:
+            acc = "float acc = -INFINITY;"
+            upd = f"acc = max(acc, p[gid * {nchunks} + c]);"
+        else:
+            acc = "float acc = 0.0f;"
+            upd = f"acc += p[gid * {nchunks} + c];"
+        return "\n".join([
+            "__kernel void fused(__global const float* p, __global float* out) {",
+            f"int gid = get_global_id(0); if (gid >= {out_size}) return;",
+            acc,
+            f"for (int c = 0; c < {nchunks}; c++) {{" + upd + "}",
+            "out[gid] = acc;",
+            "}",
+        ])
+
     @classmethod
     def schedule(cls, ast, out_shape):
         while True:
@@ -339,18 +442,23 @@ class GPUBuffer(ExplicitExecAST):
                 reduce_node, reduced_shape = find_reduce(ast, out_shape)
                 if reduce_node is None:
                     if ast.op == LoadOps.FROMCPU:
+                        if isinstance(ast.arg, GPUBuffer):
+                            return ast.arg
                         return cls.fromCPU(ast.arg)
                     return cls.exec_ast(ast, out_shape)
                 tmp = cls.exec_ast(reduce_node, reduced_shape)
+                # embed the split output on the device: no toCPU()/FROMCPU()
+                # host round-trip, so intermediates stay resident between the
+                # schedule passes.
                 ast = replace_node(ast, reduce_node,
-                    LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp.toCPU()))
+                    LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp))
             except NeedRealize as e:
                 sub = e.node
                 if sub.realized is not None:
                     raise RuntimeError("Node requested realization twice (infinite loop guard)")
                 tmp = cls.exec_ast(sub.op, sub.shape)
                 ast = replace_node(ast, sub.op,
-                    LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp.toCPU()))
+                    LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp))
 
 
 class NeedRealize(Exception):
@@ -383,9 +491,9 @@ class KernelBuilder:
                 code.append("float acc = -INFINITY;")
             code.append(f"for (int r = 0; r < {self.reduce_size}; r++) {{")
 
-        for i, buf in enumerate(buffers.values()):
+        for i, (buf_name, buf) in enumerate(buffers.items()):
             code += gen_index_with_padding(
-                buf, buf.shape, buf.stride, buf.name,
+                buf, buf.shape, buf.stride, buf_name,
                 self.reduce_axes if self.reduce_size > 0 else None,
                 prefix=f"a{i}_", out_shape=out_shape)
 
@@ -397,5 +505,46 @@ class KernelBuilder:
             code.append("}")
         else:
             code.append("}")
+
+        return "\n".join(code)
+
+    def build_chunked_reduce(self, out_shape, nchunks, chunk_size, buffers):
+        """Two-stage parallel-reduce pass 1: emit a kernel that grids over
+        out_size*nchunks work-items, each accumulating a contiguous slice of
+        the (flattened) reduced index space into `partial[gid]`."""
+        out_size = math.prod(out_shape)
+        code = []
+        code.append("__kernel void fused(")
+        code.append(", ".join(f"__global float* {b}" for b in self.params))
+        code.append(", __global float* partial) {")
+
+        code.append("int gid = get_global_id(0);")
+        code.append(f"if (gid >= {out_size} * {nchunks}) return;")
+        # out_idx = flat position of the output element; chunk = which slice
+        # of the reduce range this work-item accumulates.
+        code.append(f"int out_idx = gid / {nchunks};")
+        code.append(f"int chunk = gid % {nchunks};")
+        code.append(f"int rbase = chunk * {chunk_size};")
+
+        if self.reduce_op == ReduceOps.SUM:
+            code.append("float acc = 0.0f;")
+        elif self.reduce_op == ReduceOps.MAX:
+            code.append("float acc = -INFINITY;")
+        code.append(f"for (int rbar = 0; rbar < {chunk_size}; rbar++) {{")
+        # combined reduced-space index; the flat range [0, reduce_size) is
+        # decomposed by the same reduce_divs the index generator uses.
+        code.append("int r = rbase + rbar;")
+        code.append(f"if (r >= {self.reduce_size}) break;")
+
+        for i, (buf_name, buf) in enumerate(buffers.items()):
+            code += gen_index_with_padding(
+                buf, buf.shape, buf.stride, buf_name,
+                self.reduce_axes,
+                prefix=f"a{i}_", out_shape=out_shape, gid_var="out_idx")
+
+        code += self.expr
+        code.append("}")
+        code.append("partial[gid] = acc;")
+        code.append("}")
 
         return "\n".join(code)
