@@ -1,7 +1,7 @@
 from __future__ import annotations
-from typing import NamedTuple, Union, Tuple, Any
-from enum import Enum
-import numpy as np
+
+import sys, weakref, os
+
 from minigrad.ops import (
     LazyOp,
     OpType,
@@ -16,12 +16,14 @@ from minigrad.llops.ops_cpu import CPUBuffer
 from minigrad.llops.ops_gpu import GPUBuffer
 from minigrad.llops.ops_rust import RCPUBuffer
 from minigrad.helpers import reduce_shape
-from minigrad.helpers import ConvArgs, get_conv_args
-import sys, weakref, os
+from minigrad.helpers import ConvArgs
 
 sys.setrecursionlimit(10000)
 LAZY = int(os.getenv("LAZY", "1"))
 USE_RUST = int(os.getenv("USE_RUST", "1"))
+
+if USE_RUST:
+    print("Using Rust backend for CPU computations.")
 
 
 class Device:
@@ -39,7 +41,6 @@ def get_weakop(op) -> LazyOp:
     )
 
 
-# TODO optimization,
 class LazyBuffer:
     lazy_cache: weakref.WeakValueDictionary[LazyOp, LazyBuffer] = (
         weakref.WeakValueDictionary()

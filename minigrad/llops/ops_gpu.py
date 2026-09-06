@@ -4,16 +4,30 @@ import pyopencl as cl
 import numpy as np
 from typing import Optional
 
-from minigrad.ops import (ExplicitExecAST, LazyOp,BinaryOps, UnaryOps,
-                          ReduceOps,MovementOps, LoadOps, OpType)
-from minigrad.helpers import (gen_index_with_padding, gen_stride,
-                              is_contiguous, stride_broadcast)
+from minigrad.ops import (
+    ExplicitExecAST,
+    LazyOp,
+    BinaryOps,
+    UnaryOps,
+    ReduceOps,
+    MovementOps,
+    LoadOps,
+    OpType,
+)
+from minigrad.helpers import (
+    gen_index_with_padding,
+    gen_stride,
+    is_contiguous,
+    stride_broadcast,
+)
 from minigrad.helpers import find_reduce, replace_node
+
 CL_DEVICE = int(os.getenv("CL_DEVICE", "0"))
 # Reduces whose flattened range is larger than this are run as a two-stage
 # parallel reduce (partial accumulation across work-items + a small combine),
 # instead of a serial single-work-item loop.
 CHUNK_THRESH = 8192
+
 
 class CL:
     ctx: Optional[cl.Context] = None
@@ -23,8 +37,9 @@ class CL:
     def __init__(self):
         if CL.ctx is not None:
             return
-        devices = sum([p.get_devices(cl.device_type.GPU)\
-                       for p in cl.get_platforms()],[])
+        devices = sum(
+            [p.get_devices(cl.device_type.GPU) for p in cl.get_platforms()], []
+        )
         CL.ctx = cl.Context([devices[CL_DEVICE]])
         CL.queue = cl.CommandQueue(CL.ctx)
 
@@ -49,18 +64,27 @@ class GPUBuffer(ExplicitExecAST):
     # op -> C expression fragment. For unary ops the value is a *prefix* that is
     # closed with the corresponding suffix in OPFN_SUFFIX.
     OPFN = {
-        BinaryOps.ADD: "+", BinaryOps.MUL: "*",
-        BinaryOps.SUB: "-", BinaryOps.DIV: "/",
-        BinaryOps.CMPEQ: "==", BinaryOps.POW: "pow",
-        UnaryOps.RECIPROCAL: "1.0f/", UnaryOps.RELU: "max(0.0f,",
-        UnaryOps.EXP: "exp(", UnaryOps.LOG: "log(",
-        UnaryOps.NEG: "(-", UnaryOps.SIGN: "sign(",
+        BinaryOps.ADD: "+",
+        BinaryOps.MUL: "*",
+        BinaryOps.SUB: "-",
+        BinaryOps.DIV: "/",
+        BinaryOps.CMPEQ: "==",
+        BinaryOps.POW: "pow",
+        UnaryOps.RECIPROCAL: "1.0f/",
+        UnaryOps.RELU: "max(0.0f,",
+        UnaryOps.EXP: "exp(",
+        UnaryOps.LOG: "log(",
+        UnaryOps.NEG: "(-",
+        UnaryOps.SIGN: "sign(",
     }
     # closing suffix for the unary prefixes above (None means no closing token)
     OPFN_SUFFIX = {
-        UnaryOps.RECIPROCAL: "", UnaryOps.RELU: ")",
-        UnaryOps.EXP: ")", UnaryOps.LOG: ")",
-        UnaryOps.NEG: ")", UnaryOps.SIGN: ")",
+        UnaryOps.RECIPROCAL: "",
+        UnaryOps.RELU: ")",
+        UnaryOps.EXP: ")",
+        UnaryOps.LOG: ")",
+        UnaryOps.NEG: ")",
+        UnaryOps.SIGN: ")",
     }
 
     def __init__(self, shape, stride, name=None, buf=None):
@@ -91,8 +115,11 @@ class GPUBuffer(ExplicitExecAST):
             if cached is not None:
                 return GPUBuffer(x.shape, gen_stride(x.shape), "a", cached)
         x = x.astype(np.float32)
-        buf = cl.Buffer(CL().ctx, cl.mem_flags.READ_ONLY |\
-                        cl.mem_flags.COPY_HOST_PTR,hostbuf=x.ravel())
+        buf = cl.Buffer(
+            CL().ctx,
+            cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+            hostbuf=x.ravel(),
+        )
         if not no_cache:
             try:
                 GPUBuffer._leaf_cache[x] = buf
@@ -143,10 +170,12 @@ class GPUBuffer(ExplicitExecAST):
         # snapshot mutable src-buffer metadata so we can restore after the kernel,
         # because movement ops mutate the shared load buffers in place.
         orig_meta = {}
+
         def snapshot(buf):
             if buf not in orig_meta:
                 orig_meta[buf] = dict(
-                    shape=buf.shape, stride=buf.stride,
+                    shape=buf.shape,
+                    stride=buf.stride,
                     offset=getattr(buf, "offset", None),
                     base_offset=getattr(buf, "base_offset", None),
                     padding=getattr(buf, "padding", None),
@@ -172,8 +201,10 @@ class GPUBuffer(ExplicitExecAST):
             # ---------------- Binary ----------------
             if x.op in BinaryOps:
                 if kb.reduce_size >= 1:
-                    raise RuntimeError("Elementwise op after reduce detected."
-                                       "Split kernel before reduce.")
+                    raise RuntimeError(
+                        "Elementwise op after reduce detected."
+                        "Split kernel before reduce."
+                    )
                 a, b = src[0][0], src[1][0]
                 t = f"t{cls.tmp_id}"
                 cls.tmp_id += 1
@@ -187,8 +218,10 @@ class GPUBuffer(ExplicitExecAST):
             # ---------------- Unary ----------------
             if x.op in UnaryOps:
                 if kb.reduce_size >= 1:
-                    raise RuntimeError("Elementwise op after reduce detected."
-                                       "Split kernel before reduce.")
+                    raise RuntimeError(
+                        "Elementwise op after reduce detected."
+                        "Split kernel before reduce."
+                    )
                 a = src[0][0]
                 t = f"t{cls.tmp_id}"
                 cls.tmp_id += 1
@@ -261,8 +294,9 @@ class GPUBuffer(ExplicitExecAST):
                     buf.offset = [0] * len(buf.shape)
                 for i, (s, _) in enumerate(x.arg):
                     buf.offset[i] += s
-                buf.base_offset = sum(buf.offset[i] * buf.stride[i] for i
-                                      in range(len(buf.offset)))
+                buf.base_offset = sum(
+                    buf.offset[i] * buf.stride[i] for i in range(len(buf.offset))
+                )
                 return src[0][0], buf
 
             if x.op == MovementOps.PAD:
@@ -299,8 +333,9 @@ class GPUBuffer(ExplicitExecAST):
                     buf.offset[ax] = buf.offset[ax] + buf.shape[ax] - 1
                 # constant offset must use the ORIGINAL (pre-flip) strides so it
                 # composes correctly with the negative strides that follow.
-                buf.base_offset = sum(buf.offset[i] * buf.stride[i] for i
-                                      in range(len(buf.offset)))
+                buf.base_offset = sum(
+                    buf.offset[i] * buf.stride[i] for i in range(len(buf.offset))
+                )
                 stride = list(buf.stride)
                 for ax in axes:
                     stride[ax] *= -1
@@ -360,15 +395,14 @@ class GPUBuffer(ExplicitExecAST):
 
             # READ_WRITE: intermediate outputs may be embedded (on-device) as
             # inputs of a following schedule pass and read back.
-            out_buf = cl.Buffer(CL().ctx, cl.mem_flags.READ_WRITE,
-                                4 * out_size)
+            out_buf = cl.Buffer(CL().ctx, cl.mem_flags.READ_WRITE, 4 * out_size)
 
             if nchunks > 0:
                 chunk_size = (kb.reduce_size + nchunks - 1) // nchunks
-                partial = cl.Buffer(CL().ctx, cl.mem_flags.READ_WRITE,
-                                    4 * out_size * nchunks)
-                src = kb.build_chunked_reduce(out_shape, nchunks, chunk_size,
-                                              buffers)
+                partial = cl.Buffer(
+                    CL().ctx, cl.mem_flags.READ_WRITE, 4 * out_size * nchunks
+                )
+                src = kb.build_chunked_reduce(out_shape, nchunks, chunk_size, buffers)
                 kernel = CL.get_kernel(src)
                 for i, b in enumerate(cl_buffers):
                     kernel.set_arg(i, b)
@@ -426,14 +460,16 @@ class GPUBuffer(ExplicitExecAST):
         else:
             acc = "float acc = 0.0f;"
             upd = f"acc += p[gid * {nchunks} + c];"
-        return "\n".join([
-            "__kernel void fused(__global const float* p, __global float* out) {",
-            f"int gid = get_global_id(0); if (gid >= {out_size}) return;",
-            acc,
-            f"for (int c = 0; c < {nchunks}; c++) {{" + upd + "}",
-            "out[gid] = acc;",
-            "}",
-        ])
+        return "\n".join(
+            [
+                "__kernel void fused(__global const float* p, __global float* out) {",
+                f"int gid = get_global_id(0); if (gid >= {out_size}) return;",
+                acc,
+                f"for (int c = 0; c < {nchunks}; c++) {{" + upd + "}",
+                "out[gid] = acc;",
+                "}",
+            ]
+        )
 
     @classmethod
     def schedule(cls, ast, out_shape):
@@ -450,15 +486,19 @@ class GPUBuffer(ExplicitExecAST):
                 # embed the split output on the device: no toCPU()/FROMCPU()
                 # host round-trip, so intermediates stay resident between the
                 # schedule passes.
-                ast = replace_node(ast, reduce_node,
-                    LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp))
+                ast = replace_node(
+                    ast, reduce_node, LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp)
+                )
             except NeedRealize as e:
                 sub = e.node
                 if sub.realized is not None:
-                    raise RuntimeError("Node requested realization twice (infinite loop guard)")
+                    raise RuntimeError(
+                        "Node requested realization twice (infinite loop guard)"
+                    )
                 tmp = cls.exec_ast(sub.op, sub.shape)
-                ast = replace_node(ast, sub.op,
-                    LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp))
+                ast = replace_node(
+                    ast, sub.op, LazyOp(LoadOps.FROMCPU, tuple(), arg=tmp)
+                )
 
 
 class NeedRealize(Exception):
@@ -493,9 +533,14 @@ class KernelBuilder:
 
         for i, (buf_name, buf) in enumerate(buffers.items()):
             code += gen_index_with_padding(
-                buf, buf.shape, buf.stride, buf_name,
+                buf,
+                buf.shape,
+                buf.stride,
+                buf_name,
                 self.reduce_axes if self.reduce_size > 0 else None,
-                prefix=f"a{i}_", out_shape=out_shape)
+                prefix=f"a{i}_",
+                out_shape=out_shape,
+            )
 
         code += self.expr
 
@@ -538,9 +583,15 @@ class KernelBuilder:
 
         for i, (buf_name, buf) in enumerate(buffers.items()):
             code += gen_index_with_padding(
-                buf, buf.shape, buf.stride, buf_name,
+                buf,
+                buf.shape,
+                buf.stride,
+                buf_name,
                 self.reduce_axes,
-                prefix=f"a{i}_", out_shape=out_shape, gid_var="out_idx")
+                prefix=f"a{i}_",
+                out_shape=out_shape,
+                gid_var="out_idx",
+            )
 
         code += self.expr
         code.append("}")

@@ -12,3 +12,4 @@ gpt_2.py
 data
 minigrad/models/__pycache__/
 tests/__pycache__/
+.env

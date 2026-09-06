@@ -190,6 +190,7 @@ is faster.
 | Serial `.sum()` iterator | no SIMD, ~3× behind NumPy on reduces | hand-unrolled lane accumulators |
 | Reduce inner loop recomputed indices | 43× slower than NumPy (`sum` axis) | precomputed base offsets / slice fast-path |
 | `arg[0].ravel` (missing parens) | `masked_fill` silently passed a bound method | fixed call in `ops_rust.py:80` |
+| `sign` used `f32::signum()` | `sign(0)=1` instead of `0`, corrupting `relu` backward gradients (`abs`/`sign`/`sum_relu` all-zero or wrong grads) | special-case zero → `0.0`, matching NumPy semantics |
 
 ---
 
@@ -198,6 +199,21 @@ is faster.
 All kernels are validated against NumPy over random `f32` inputs across operators and axis choices (including
 non-trailing reductions like `sum(axis=0)` and `sum(axes=(0,2))`). Every elementwise op and every reduce variant
 matched NumPy (`np.allclose`).
+
+### `sign` at zero
+
+Rust's `f32::signum()` returns `1.0` for `+0.0` (and `-1.0` for `-0.0`), whereas NumPy's `np.sign(0)` is `0`. This
+matters because `Relu.backward` computes its mask as `sign(relu(x))` — a value of `1` at `relu(x)=0` wrongly lets
+gradient through where the activation is clamped, producing a zeroed/incorrect gradient for anything built from
+`relu` (`abs`, `sign`, `sum_relu`). The kernel now special-cases zero to match NumPy:
+
+```rust
+pub fn sign<'py>(... ) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    unary_op(py, x, stride, out_shape, |v| {
+        if v == 0.0 { 0.0 } else { v.signum() }
+    })
+}
+```
 
 ## Scope & Limits
 
