@@ -212,6 +212,11 @@ class Tensor:
             # del node._ctx
     
     def __getitem__(self,value):
+        # tensor / integer-array index: embedding[token_ids] -> gather along dim 0
+        if isinstance(value, (Tensor, np.ndarray)):
+            if isinstance(value, np.ndarray):
+                value = Tensor(value, device=self.device)
+            return self.gather(0, value)
         idxs = list(value if isinstance(value, (list, tuple)) else [value])
         ndim = len(self.shape)
 
@@ -309,7 +314,154 @@ class Tensor:
             ret = ret.reshape(*tuple(final_shape))
 
         return ret
-    
+
+    # gather along `dim` using integer indices; lazy via one-hot + matmul (no python loops).
+    def gather(self, dim:int, indices)->Tensor:
+        dim = self._resolve_dim(dim)
+        ndim, size = len(self.shape), self.shape[dim]
+        if not isinstance(indices, Tensor):
+            indices = Tensor(np.asarray(indices, dtype=np.float32), device=self.device)
+        idx = np.asarray(indices.numpy())
+        if np.issubdtype(idx.dtype, np.bool_):
+            raise ValueError("gather indices must be integers (got bool array)")
+        is_int = np.issubdtype(idx.dtype, np.integer)
+        is_float = np.issubdtype(idx.dtype, np.floating) and np.allclose(idx, np.round(idx))
+        if not (is_int or is_float):
+            raise ValueError(f"gather indices must be integers, got dtype {idx.dtype}")
+        idx = idx.astype(np.int64)
+        if idx.size:
+            lo, hi = int(idx.min()), int(idx.max())
+            if lo < -size or hi >= size:
+                raise IndexError(f"gather index out of bounds for axis {dim} with size {size}: range [{lo}, {hi}]")
+        pos = np.atleast_1d(idx % size)  # normalize negatives; numpy stores tensors as float32
+        # one-hot matrix: O[*pos.shape, size]
+        ar = Tensor(np.arange(size, dtype=np.float32), device=self.device, requires_grad=False)
+        pt = Tensor(np.asarray(pos, dtype=np.float32), device=self.device, requires_grad=False)
+        O = Tensor.broadcasted(Tensor._eq, pt.reshape(*pos.shape, 1), ar.reshape(*(1,) * len(pos.shape), size))
+        rest = [i for i in range(ndim) if i != dim]
+        tab = self.permute((dim, *rest))
+        if rest:
+            tab = tab.reshape(size, math.prod(self.shape[i] for i in rest))
+        out = O.matmul(tab)
+        return out.reshape(*idx.shape, *tuple(self.shape[i] for i in rest))
+
+    # one-hot scatter matrix: rows are axis positions, cols are the (ordered) selection.
+    def _sel_matrix(self, axis:int, sel):
+        size = self.shape[axis]
+        a = Tensor(np.arange(size, dtype=np.float32), device=self.device, requires_grad=False).reshape(size, 1)
+        s = Tensor(np.asarray(sel, dtype=np.float32), device=self.device, requires_grad=False).reshape(1, len(sel))
+        return Tensor.broadcasted(Tensor._eq, a, s)   # (size, len(sel))
+
+    def _expand_mask(self, axis:int, sel, out_shape):
+        m = self._sel_matrix(axis, sel).sum(axis=1)   # (size,)
+        return m.reshape(*((1,) * axis), self.shape[axis], *((1,) * (self.ndim - axis - 1))).expand(*out_shape)
+
+    @staticmethod
+    def _broadcast_to(t, shape):
+        if len(t.shape) > len(shape):
+            raise ValueError(f"cannot broadcast tensor of shape {t.shape} to {shape}")
+        left = len(shape) - t.ndim
+        for j, (s, e) in enumerate(zip(t.shape, shape[left:])):
+            if s != e and s != 1:
+                raise ValueError(f"cannot broadcast tensor of shape {t.shape} to {shape}")
+        return t.reshape(*(1,) * left, *t.shape).expand(*shape)
+
+    # lazy indexed assignment: mask-based scatter, no eager mutation.
+    def __setitem__(self, key, value):
+        idxs = list(key if isinstance(key, (list, tuple)) else [key])
+        ndim = len(self.shape)
+        n_real = sum(1 for v in idxs if (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, slice))
+        if n_real > ndim:
+            raise IndexError(f"too many indices for tensor of dimension {ndim}")
+        if idxs.count(Ellipsis) > 1:
+            raise IndexError("an index can only have a single ellipsis ('...')")
+        if Ellipsis in idxs:
+            epos = idxs.index(Ellipsis)
+            idxs = idxs[:epos] + [slice(None)] * (ndim - n_real) + idxs[epos + 1:]
+        explicit = []  # (axis, ordered positions, n) for non-trivial selections
+        region = []    # kept dims in source-axis order (ints are dropped)
+        ax_pos = {}    # source axis -> region position for kept dims
+        big = None     # the single axis with >1 selected positions, if any
+        di = 0
+        for v in idxs:
+            if v is None:
+                raise NotImplementedError("newaxis (None) is not supported in indexed assignment")
+            if isinstance(v, int) and not isinstance(v, bool):
+                if not (-self.shape[di] <= v < self.shape[di]):
+                    raise IndexError(f"index {v} is out of bounds for axis {di} with size {self.shape[di]}")
+                i = v + self.shape[di] if v < 0 else v
+                explicit.append((di, [i], 1))
+                di += 1
+                continue
+            if isinstance(v, slice):
+                start, stop, step = v.indices(self.shape[di])
+                n = len(range(start, stop, step)) if step else 0
+                full = abs(step) == 1 and start == 0 and stop == self.shape[di]
+                if not full:
+                    positions = list(range(start, stop, step))
+                    explicit.append((di, positions, n))
+                    region.append(n)
+                    ax_pos[di] = len(region) - 1
+                    if n > 1:
+                        if big is not None:
+                            raise NotImplementedError(
+                                "multi-axis indexed assignment with >1 selected positions per axis is not supported")
+                        big = di
+                else:
+                    region.append(self.shape[di])
+                di += 1
+                continue
+            raise IndexError(
+                f"only integers, slices (':'), ellipsis ('...') are valid assignment indices, got {type(v)}")
+        while di < ndim:
+            region.append(self.shape[di])
+            di += 1
+
+        v = value if isinstance(value, Tensor) else Tensor(np.asarray(value, dtype=np.float32), device=self.device)
+        if not explicit:
+            self.assign(self._broadcast_to(v, tuple(self.shape)))
+            return
+        # empty selection: no-op
+        if any(n == 0 for _, _, n in explicit):
+            return
+        region_shape = tuple(region)
+        vb = self._broadcast_to(v, region_shape)
+        explicit_set = {ax for ax, _, _ in explicit}
+
+        if big is not None and vb.shape[ax_pos[big]] == region_shape[ax_pos[big]]:
+            # ordered scatter along the single selection axis (correct for stepped / reversed selections)
+            sel = next(sel for ax, sel, _ in explicit if ax == big)
+            self._ax_pos = ax_pos
+            sc = self._scatter_ordered(big, sel, vb)
+        else:
+            # generic broadcast scatter: replicate value into a 1-per-explicit-axis target, then mask
+            vtar = tuple(1 if i in explicit_set else self.shape[i] for i in range(ndim))
+            sc = self._broadcast_to(v, vtar).expand(*self.shape)
+
+        # selection mask: product of per-axis masks, expanded to full shape
+        m = None
+        for axis, sel, _ in explicit:
+            axis_mask = self._expand_mask(axis, sel, tuple(self.shape))
+            m = axis_mask if m is None else m * axis_mask
+        negm = m.mul(-1).add(1)
+        self.assign(m.mul(sc).add(negm.mul(self)))
+
+    def _scatter_ordered(self, axis:int, sel, vb):
+        ndim = len(self.shape)
+        n = vb.shape[self._ax_pos[axis]]
+        vtar = tuple(n if i == axis else self.shape[i] for i in range(ndim))
+        vfull = vb.expand(*vtar)  # replicate over int / full axes (masked later)
+        perm_src = [axis] + [i for i in range(ndim) if i != axis]
+        vfirst = vfull.permute(perm_src)          # (n, *others_full)
+        others_shape = tuple(self.shape[i] for i in range(ndim) if i != axis)
+        P = math.prod(others_shape)
+        vmat = vfirst.reshape(n, P)
+        O = self._sel_matrix(axis, sel)           # (size, n)
+        sc = O.matmul(vmat)                       # (size, P)
+        sc = sc.reshape(self.shape[axis], *others_shape)
+        perm_back = [0 if j == axis else 1 + sum(1 for i in range(ndim) if i != axis and i < j) for j in range(ndim)]
+        return sc.permute(perm_back)
+
     def cat(self, *args, dim=0):
         # make positive dim
         dim = (dim + len(self.shape)) if dim < 0 else dim
@@ -341,6 +493,7 @@ class Tensor:
     def mul(self,x): return Tensor.broadcasted(Tensor._mul,self,x)
     def add(self,x): return Tensor.broadcasted(Tensor._add,self,x)
     def sub(self,x): return Tensor.broadcasted(Tensor._sub,self,x)
+    def eq(self,x): return Tensor.broadcasted(Tensor._eq,self,x)
     def pow(self,x): return Tensor.broadcasted(Tensor._pow,self,x)
     # for  number y, it get 1/number. then broadcast the value;
     def div(self,y): return self * (y.reciprocal() if isinstance(y,Tensor) else (1/y))

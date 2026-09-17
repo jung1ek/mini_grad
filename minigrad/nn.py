@@ -101,27 +101,8 @@ class Embedding(Module):
         self.embedding = Parameter(Tensor.randn(vocab,d_model))
 
     def forward(self,x: Tensor):
-        assert len(x.shape) == 2, f"Expect batch and seq_len"
-        batch,seq_len = x.shape
-        batch_out = None  # will become (batch, seq_len, d_model)
-
-        for b in range(batch):
-            seq_out = None  # will become (seq_len, d_model)
-            for s in range(seq_len):
-                idx = int(x[b][s].data.item())
-                vec = self.embedding.value[idx].unsqueeze(0)
-                # vec shape: (1, d_model)
-                if seq_out is None:
-                    seq_out = vec
-                else:
-                    seq_out = seq_out.cat(vec, dim=0)
-            # seq_out shape: (seq_len, d_model)
-            seq_out = seq_out.unsqueeze(0)  # (1, seq_len, d_model)
-            if batch_out is None:
-                batch_out = seq_out
-            else:
-                batch_out = batch_out.cat(seq_out, dim=0)
-        return batch_out
+        # gather: input_x[tokens] expands (batch, seq_len) -> (batch, seq_len, d_model) lazily
+        return self.embedding.value[x]
 
 class Linear(Module):
     def __init__(self,in_features,out_featues):

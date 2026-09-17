@@ -79,7 +79,14 @@ class Exp(Function):
 
     def backward(self,output_grad):
         return output_grad.binary_op(BinaryOps.MUL,self.saved_tensors[0]) if self.need_input_grad[0] else None
-    
+
+class Eq(Function):
+    # elementwise equality via existing CMPEQ binary op; no gradient (integer-like semantics).
+    def forward(self, x: LazyBuffer, y: LazyBuffer)-> LazyBuffer:
+        return x.binary_op(BinaryOps.CMPEQ,y)
+    def backward(self, output_grad):
+        return None, None
+
 class Masked_Fill(Function):
 
     def forward(self, x,mask,value):
