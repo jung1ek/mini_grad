@@ -261,11 +261,18 @@ class GPUBuffer(ExplicitExecAST):
                 if hasattr(buf, "padding"):
                     raise NeedRealize(x.src[0])
                 snapshot(buf)
+                # A reshape that actually relabels a strided/offset view could
+                # silently misread the strides/offsets, so materialize first.
+                # A pure-broadcast view (all strides 0) addresses a single
+                # constant element and may be freely reshaped (e.g. the mean /
+                # keepdim backward paths reshape reduced-to-(1,) scalars).
                 if not is_contiguous(buf.shape, buf.stride):
-                    if len(x.arg) != len(buf.stride):
+                    if any(s != 0 for s in buf.stride):
                         raise NeedRealize(x.src[0])
-                else:
-                    buf.stride = gen_stride(x.arg)
+                    buf.stride = (0,) * len(x.arg)
+                    buf.shape = x.arg
+                    return src[0][0], buf
+                buf.stride = gen_stride(x.arg)
                 buf.shape = x.arg
                 return src[0][0], buf
 
@@ -321,21 +328,26 @@ class GPUBuffer(ExplicitExecAST):
 
             if x.op == MovementOps.FLIP:
                 buf = src[0][1]
-                if hasattr(buf, "padding") or buf.name.startswith("t"):
+                # Same rule as STRIDED: fusing a flip onto an offset-carrying
+                # view mutates the shared leaf buffer in place; when the same
+                # leaf feeds both a view chain and the grad accumulation, the
+                # two branches clobber each other's metadata. Materialize the
+                # source so the flip always applies to an offset-free buffer.
+                if hasattr(buf, "padding") or buf.name.startswith("t") or hasattr(buf, "offset"):
                     raise NeedRealize(x.src[0])
                 snapshot(buf)
                 axes = x.arg
                 if not hasattr(buf, "offset"):
                     buf.offset = [0] * len(buf.shape)
                     buf.base_offset = 0
-                # accumulate positive element offsets for the flipped dims
+                # a flip maps index i -> (shape-1 - i); the flat base offset must
+                # shift by (shape-1)*stride along each flipped axis, computed
+                # against the CURRENT (pre-negation) strides so that consecutive
+                # flips compose (a double flip cancels back to identity) instead
+                # of accumulating the shift twice.
                 for ax in axes:
-                    buf.offset[ax] = buf.offset[ax] + buf.shape[ax] - 1
-                # constant offset must use the ORIGINAL (pre-flip) strides so it
-                # composes correctly with the negative strides that follow.
-                buf.base_offset = sum(
-                    buf.offset[i] * buf.stride[i] for i in range(len(buf.offset))
-                )
+                    buf.base_offset += (buf.shape[ax] - 1) * buf.stride[ax]
+                    buf.offset[ax] += buf.shape[ax] - 1
                 stride = list(buf.stride)
                 for ax in axes:
                     stride[ax] *= -1
@@ -346,11 +358,13 @@ class GPUBuffer(ExplicitExecAST):
                 buf = src[0][1]
                 if hasattr(buf, "padding"):
                     raise NeedRealize(x.src[0])
-                # STRIDED (used for conv im2col) bakes the target-space strides
-                # from the logical shape, assuming a contiguous source. A
-                # non-contiguous source (e.g. a permuted/reshaped view feeding
-                # the weight-gradient conv) must be materialized first.
-                if not is_contiguous(buf.shape, buf.stride):
+                # STRIDED (used for conv im2col / strided slicing) bakes the
+                # target-space strides from the logical shape, assuming a
+                # contiguous, offset-free source. A non-contiguous source (e.g.
+                # a permuted/reshaped view feeding the weight-gradient conv) or
+                # one carrying a shrink offset must be materialized first,
+                # otherwise the relabeled strides silently misread the offset.
+                if not is_contiguous(buf.shape, buf.stride) or hasattr(buf, "offset"):
                     raise NeedRealize(x.src[0])
                 snapshot(buf)
                 # STRIDED strides are already expressed in element units; do not

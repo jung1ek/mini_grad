@@ -1,7 +1,7 @@
 from __future__ import annotations
 from minigrad.tensor import Function
 from minigrad.lazy import MovementOps, LazyBuffer,BinaryOps,ReduceOps,ProcessingOps, UnaryOps
-from minigrad.helpers import reduce_shape, shape_to_axis, ConvArgs, get_conv_args, normalize_axis, keepdim_shape_from_reduced
+from minigrad.helpers import reduce_shape, shape_to_axis, ConvArgs, get_conv_args, normalize_axis, keepdim_shape_from_reduced, gen_stride
 
 class Mul(Function):
     def forward(self, x: LazyBuffer, y: LazyBuffer)-> LazyBuffer:
@@ -102,6 +102,49 @@ class Slice(Function):
     def backward(self, output_grad: LazyBuffer):
         ret = output_grad.slice(arg=self.narg)
         return ret if self.need_input_grad[0] else None
+
+class Strided(Function):
+    # gathers every `step` element inside the (already shrunk) block.
+    # arg: tuple of (size, stride) per dim; stride in element units.
+    def forward(self, x : LazyBuffer, arg=None):
+        self.input_shape = x.shape
+        self.arg = arg
+        g = gen_stride(self.input_shape)
+        self.steps = tuple(a[1] // g[i] for i, a in enumerate(arg))
+        ret = x.movement_op(MovementOps.STRIDED, arg)
+        assert ret.shape == tuple(a[0] for a in arg)
+        return ret
+
+    def backward(self, output_grad: LazyBuffer):
+        if not self.need_input_grad[0]:
+            return None
+        # scatter each grad back at position k*step inside the block, zero elsewhere
+        ret = output_grad
+        for i, step in enumerate(self.steps):
+            if step <= 1:
+                continue
+            # (.., n, ..) -> (.., n, step, ..) -> (.., n*step, ..)
+            shape = tuple(ret.shape[:i]) + (ret.shape[i], 1) + tuple(ret.shape[i+1:])
+            ret = ret.movement_op(MovementOps.RESHAPE, shape)
+            pad = [(0, 0)] * len(ret.shape)
+            pad[i + 1] = (0, step - 1)
+            ret = ret.movement_op(MovementOps.PAD, tuple(pad))
+            length = ret.shape[i] * ret.shape[i + 1]
+            ret = ret.movement_op(
+                MovementOps.RESHAPE,
+                tuple(ret.shape[:i]) + (length,) + tuple(ret.shape[i + 2:]),
+            )
+            # fit into the block (block length may be less or greater than n*step)
+            diff = self.input_shape[i] - length
+            if diff > 0:
+                pad = [(0, 0)] * len(ret.shape)
+                pad[i] = (0, diff)
+                ret = ret.movement_op(MovementOps.PAD, tuple(pad))
+            elif diff < 0:
+                shr = [(0, s) for s in ret.shape]
+                shr[i] = (0, self.input_shape[i])
+                ret = ret.movement_op(MovementOps.SHRINK, tuple(shr))
+        return ret
 
 class Max(Function):
     def forward(self,x,axis=None,keepdim=False):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 import numpy as np
 from minigrad.lazy import LazyBuffer
+from minigrad.helpers import gen_stride
 from typing import Optional, Literal, Sequence, Callable, List
 import functools, inspect, importlib, itertools
 import math
@@ -116,9 +117,10 @@ class Tensor:
         return x
     
     def reshape(self,*shape) :
-        known_dims = [s for s in shape if s!=-1]
-        inferred_dim = self.size()//math.prod(known_dims)
-        shape = tuple(inferred_dim if dim == -1 else dim for dim in shape)
+        if -1 in shape:
+            known_dims = [s for s in shape if s!=-1]
+            inferred_dim = self.size()//math.prod(known_dims)
+            shape = tuple(inferred_dim if dim == -1 else dim for dim in shape)
         assert self.size() == math.prod(shape),f"Cannot reshape {self.shape} -> {shape}"
         return self._reshape.apply(self,shape=shape)
     
@@ -210,37 +212,103 @@ class Tensor:
             # del node._ctx
     
     def __getitem__(self,value):
-        arg, new_shape = [],[]
-        # iterate through each slice index.
-        for i, rs in enumerate(value if isinstance(value, (list,tuple)) else [value]) if value is not None else []:
-            # if the indexing value is int not slice; (1) int , (1:2) slice
-            if isinstance(rs, int):
-                # absolute-normalize negative int index, then use a 1-length slice (rank preserved,
-                # dropped later by reshape)
-                idx = rs % self.shape[i]
-                arg.append((idx, idx + 1))
-                continue
-            s = rs
-            # normalize start to absolute positive bound
-            start = s.start if s.start is not None else 0
-            if start < 0:
-                start = self.shape[i] + start
-            # normalize stop to absolute positive bound
-            stop = s.stop if s.stop is not None else self.shape[i]
-            if stop < 0:
-                stop = self.shape[i] + stop
-            # disallow stride
-            assert s.step is None or s.step == 1
-            arg.append((start, stop))
-            # stop - start, new shape if it is int then remove that dim
-            new_shape.append(stop - start)
-        # add un touched dim
-        new_shape+= [self.shape[i] for i in range(len(arg),len(self.shape))]
+        idxs = list(value if isinstance(value, (list, tuple)) else [value])
+        ndim = len(self.shape)
 
-        # slice all dimensions explictely (0, dim)
-        arg = arg + [(0, self.shape[i]) for i in range(len(arg),len(self.shape))]
-        # slice based on slice indices and reshape; need reshape (slice always preserves rank.) to drop 1 dim
-        return self.slice.apply(self,arg=arg).reshape(*new_shape if len(new_shape) else ())
+        # number of dimensions actually indexed by int/slice (None/ellipsis don't consume dims)
+        n_real = sum(
+            1 for v in idxs if (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, slice)
+        )
+        if n_real > ndim:
+            raise IndexError(f"too many indices for tensor of dimension {ndim}")
+
+        # expand a single ellipsis into as many full slices as needed
+        if idxs.count(Ellipsis) > 1:
+            raise IndexError("an index can only have a single ellipsis ('...')")
+        if Ellipsis in idxs:
+            epos = idxs.index(Ellipsis)
+            idxs = idxs[:epos] + [slice(None)] * (ndim - n_real) + idxs[epos + 1:]
+
+        block_arg, pip_shape, block_shape, steps, flip_axes, final_shape = [], [], [], [], [], []
+        di = 0
+        for v in idxs:
+            if v is None:
+                # newaxis: insert a size-1 dim here
+                final_shape.append(1)
+                continue
+            if isinstance(v, int) and not isinstance(v, bool):
+                # python semantics: -dim <= v < dim
+                if not (-self.shape[di] <= v < self.shape[di]):
+                    raise IndexError(
+                        f"index {v} is out of bounds for axis {di} with size {self.shape[di]}"
+                    )
+                idx = v + self.shape[di] if v < 0 else v
+                block_arg.append((idx, idx + 1))
+                pip_shape.append(1)
+                block_shape.append(1)
+                steps.append(1)
+                di += 1
+                continue
+            if isinstance(v, slice):
+                # raises ValueError on step == 0; clamps out-of-range bounds
+                start, stop, step = v.indices(self.shape[di])
+                if step > 0:
+                    n = len(range(start, stop, step))
+                    blk = (start, stop) if n else (start, start)
+                    flip = False
+                else:
+                    n = len(range(start, stop, step))
+                    if n:
+                        last = start + (n - 1) * step  # smallest selected index
+                        blk = (last, start + 1)
+                        flip = True
+                    else:
+                        blk = (start, start)
+                        flip = False
+                block_arg.append(blk)
+                pip_shape.append(n)
+                block_shape.append(blk[1] - blk[0])
+                if flip:
+                    steps.append(abs(step))
+                    flip_axes.append(len(pip_shape) - 1)
+                else:
+                    steps.append(abs(step))
+                final_shape.append(n)
+                di += 1
+                continue
+            raise IndexError(
+                f"only integers, slices (':'), ellipsis ('...'), numpy.newaxis (None) "
+                f"and integer or boolean arrays are valid indices, got {type(v)}"
+            )
+        # untouched trailing dimensions behave as full slices
+        while di < ndim:
+            block_arg.append((0, self.shape[di]))
+            pip_shape.append(self.shape[di])
+            block_shape.append(self.shape[di])
+            steps.append(1)
+            final_shape.append(self.shape[di])
+            di += 1
+
+        # slice the block; pad+shrink handles out-of-range requests (none expected here)
+        ret = self.slice.apply(self, arg=tuple(block_arg))
+
+        # strided selection (x[::2]); keeps data lazy as a view
+        if any(s != 1 for s in steps):
+            g = gen_stride(tuple(block_shape))
+            arg_strided = tuple(
+                (s, g[i] * stp) for i, (s, stp) in enumerate(zip(pip_shape, steps))
+            )
+            ret = self.strided.apply(ret, arg=arg_strided)
+
+        # negative steps reverse with an existing flip op
+        if flip_axes:
+            ret = self.flip.apply(ret, axis=tuple(flip_axes))
+
+        # drop integer-indexed dims and insert newaxis dims
+        if tuple(final_shape) != tuple(pip_shape):
+            ret = ret.reshape(*tuple(final_shape))
+
+        return ret
     
     def cat(self, *args, dim=0):
         # make positive dim
