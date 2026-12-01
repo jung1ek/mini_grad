@@ -1,10 +1,13 @@
 from __future__ import annotations
+
+import math
+from typing import Optional, Callable, List
+import functools, inspect, importlib, itertools
+
 import numpy as np
+
 from minigrad.lazy import LazyBuffer
 from minigrad.helpers import gen_stride
-from typing import Optional, Literal, Sequence, Callable, List
-import functools, inspect, importlib, itertools
-import math
 
 
 # other is np.array while doing the broad cast [other] so, this add extra 1 dim
@@ -39,7 +42,13 @@ class Tensor:
     def data(self):
         return self.numpy()
     
-    def to(self,device:str):
+    @property
+    def value(self):
+        # compatibility alias: module parameters now store the raw Tensor as
+        # their attribute, so ``tensor.value`` refers to the tensor itself
+        return self
+    
+    def to(self,device:str)-> Tensor:
         if self.device == device:
             return self
         ret = Tensor(self.lazydata,device)
@@ -50,13 +59,13 @@ class Tensor:
             ret.grad = self.grad.to(device)
         return ret
     
-    def to_(self,device:str):
+    def to_(self,device:str)-> Tensor:
         assert self.lazydata.realized is None
         self.lazydata.device = device
         if self.grad:
             self.grad.lazydata.device = device
     
-    def size(self,x=None):
+    def size(self,x=None)-> int:
         if x is None:
             return math.prod(self.shape)
         return self.shape[x]
@@ -70,7 +79,7 @@ class Tensor:
     def requires_grad_(self,value: bool): self.requires_grad=value; return self
 
     @classmethod
-    def rand(cls,shape: tuple):
+    def rand(cls,shape: tuple)-> Tensor:
         assert type(shape)==tuple,""
         return cls(np.random.rand(*shape))
     
@@ -209,7 +218,7 @@ class Tensor:
                     assert g.shape==t.shape, f"grad shape must match tensor shape in {self._ctx!r}, {g.shape!r} != {t.shape!r}"
                     t.grad = g if t.grad is None else (t.grad + g)  # Gradient accumulation.
             # for graph visual; comment it
-            # del node._ctx
+            del node._ctx
     
     def __getitem__(self,value):
         # tensor / integer-array index: embedding[token_ids] -> gather along dim 0
@@ -446,6 +455,8 @@ class Tensor:
         negm = m.mul(-1).add(1)
         self.assign(m.mul(sc).add(negm.mul(self)))
 
+    # scatter along a single axis with >1 selected positions,
+    # using a one-hot selection matrix and matmul.
     def _scatter_ordered(self, axis:int, sel, vb):
         ndim = len(self.shape)
         n = vb.shape[self._ax_pos[axis]]
@@ -538,7 +549,7 @@ class Tensor:
         return Tensor(self.data == other,device=None,requires_grad=False)
     def __hash__(self): return id(self)
 
-    def matmul(self: Tensor,other: Tensor):
+    def matmul(self: Tensor,other: Tensor)-> Tensor:
         # broad cast, multiply and sum over axis.
         x,y,dx,dy = self,other,len(self.shape),len(other.shape)
         assert (dx>0 and dy>0),"Must be 1d"
@@ -557,7 +568,6 @@ class Tensor:
         mask = np.random.binomial(1,p=1.0-p,size=self.shape)
         return self*Tensor(mask,device=self.device,requires_grad=False) * (1/(1.0-p))
     
-    # TODO support arbitrary strides
     def _pool2d(self,py,px):
         assert self.ndim==4
         # trim if needed
@@ -570,9 +580,9 @@ class Tensor:
 
     def conv2d(self,w,bias=None,**kwargs):
         # im2col, sliding window.
-        # TODO add bias, reshape bias to [1,-1,1,1].
         return self._conv2d.apply(self,w,**kwargs) if bias is None else \
               self._conv2d.apply(self,w,**kwargs).add(bias.reshape(*[1,-1,1,1]))
+    
     def log_softmax(self,dim=-1):
         m = self - self.max(axis=dim,keepdim=True)
         _exp = m.exp()

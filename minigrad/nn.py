@@ -12,7 +12,8 @@ class Parameter:
             self.value.requires_grad_(True)
     
     def update(self,x: Tensor) -> None:
-        self.value = x
+        # mutate in place so module attributes that reference this tensor stay valid
+        self.value.assign(x)
         if hasattr(x,"requires_grad_"):
             self.value.requires_grad_(True)
 
@@ -21,12 +22,46 @@ class Parameter:
 
     def __str__(self):
         return str(self.value)
+
+    # behave like the wrapped Tensor: delegate attributes and operators so the
+    # parameter can be used directly (e.g. ``param + 1``) without ``.value``
+    def __getattr__(self, name):
+        if name == "value":
+            raise AttributeError(name)
+        return getattr(self.value, name)
+
+    def __add__(self, other): return self.value + _unwrap(other)
+    def __radd__(self, other): return _unwrap(other) + self.value
+    def __sub__(self, other): return self.value - _unwrap(other)
+    def __rsub__(self, other): return _unwrap(other) - self.value
+    def __mul__(self, other): return self.value * _unwrap(other)
+    def __rmul__(self, other): return _unwrap(other) * self.value
+    def __truediv__(self, other): return self.value / _unwrap(other)
+    def __rtruediv__(self, other): return _unwrap(other) / self.value
+    def __matmul__(self, other): return self.value @ _unwrap(other)
+    def __rmatmul__(self, other): return _unwrap(other) @ self.value
+    def __pow__(self, other): return self.value ** _unwrap(other)
+    def __rpow__(self, other): return _unwrap(other) ** self.value
+    def __neg__(self): return -self.value
+    def __getitem__(self, key): return self.value[key]
+    def __setitem__(self, key, val): self.value[key] = _unwrap(val)
+
+    def __iadd__(self, other): self.value.assign(self.value + _unwrap(other)); return self
+    def __isub__(self, other): self.value.assign(self.value - _unwrap(other)); return self
+    def __imul__(self, other): self.value.assign(self.value * _unwrap(other)); return self
+    def __itruediv__(self, other): self.value.assign(self.value / _unwrap(other)); return self
+    def __imatmul__(self, other): self.value.assign(self.value @ _unwrap(other)); return self
+    def __ipow__(self, other): self.value.assign(self.value ** _unwrap(other)); return self
+
+
+def _unwrap(x):
+    return x.value if isinstance(x, Parameter) else x
     
 
 class Module:
 
     _modules: Dict[str, Module]
-    _parameters = Dict[str, Parameter]
+    _parameters: Dict[str, Parameter]
     training : bool
 
     def __init__(self):
@@ -53,7 +88,14 @@ class Module:
             child_module.train()
 
     def named_parameters(self) -> Sequence[Tuple[str,Parameter]]:
-        pass
+        result = []
+        # add parameters from this module
+        result.extend(self.__dict__["_parameters"].items())
+        # add parameters from child modules recursively; extend the list from the result of child module
+        for name, module in self.__dict__["_modules"].items():
+            for child_name, param in module.named_parameters():
+                result.append((f"{name}.{child_name}", param))
+        return result
 
     def parameters(self) -> Sequence[Parameter]:
         result = []
@@ -73,12 +115,20 @@ class Module:
         self.__dict__["_modules"][k] = m
     
     def __setattr__(self, name, value):
-        if isinstance(value, Parameter):
+        if isinstance(value, Tensor):
+            # a bare Tensor assigned as an attribute is registered automatically
+            param = Parameter(value, name)
+            self._parameters[name] = param
+            # direct attribute access returns the underlying tensor
+            object.__setattr__(self, name, value)
+        elif isinstance(value, Parameter):
             self._parameters[name] = value
+            object.__setattr__(self, name, value)
         elif isinstance(value, Module):
             self._modules[name] = value
-
-        object.__setattr__(self, name, value)
+            object.__setattr__(self, name, value)
+        else:
+            object.__setattr__(self, name, value)
     
     def forward(self, *args, **kwds):
         raise NotImplementedError
@@ -102,7 +152,7 @@ class Embedding(Module):
 
     def forward(self,x: Tensor):
         # gather: input_x[tokens] expands (batch, seq_len) -> (batch, seq_len, d_model) lazily
-        return self.embedding.value[x]
+        return self.embedding[x]
 
 class Linear(Module):
     def __init__(self,in_features,out_featues):
@@ -111,7 +161,7 @@ class Linear(Module):
         self.bias = Parameter(Tensor.randn(out_featues))
 
     def forward(self,x):
-        return x @ self.weight.value + self.bias.value
+        return x @ self.weight + self.bias
     
 
 class CrossEntropyLoss:
