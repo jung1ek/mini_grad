@@ -70,6 +70,34 @@ def torchmlp_state(t):
     return np.concatenate([a.ravel() for a in out])
 
 
+def sync_mha(mha, torch_mha, d_model):
+    """Copy minigrad MultiHeadAttention params into torch MultiheadAttention.
+
+    minigrad Linear stores weight as (in_features, out_features), while torch
+    stores it as (out_features, in_features), hence the transpose.
+    """
+    with torch.no_grad():
+        for i in range(3):  # q, k, v projections
+            torch_mha.in_proj_weight[i * d_model : (i + 1) * d_model].copy_(
+                torch.tensor(mha.linears[i].weight.value.numpy().T)
+            )
+            torch_mha.in_proj_bias[i * d_model : (i + 1) * d_model].copy_(
+                torch.tensor(mha.linears[i].bias.value.numpy())
+            )
+        torch_mha.out_proj.weight.copy_(
+            torch.tensor(mha.linears[3].weight.value.numpy().T)
+        )
+        torch_mha.out_proj.bias.copy_(torch.tensor(mha.linears[3].bias.value.numpy()))
+
+
+def sync_conv(mc, tc):
+    """Copy minigrad Conv2d params into a torch Conv2d (layouts are identical)."""
+    with torch.no_grad():
+        tc.weight.copy_(torch.tensor(mc.weight.value.numpy()))
+        if mc.bias is not None:
+            tc.bias.copy_(torch.tensor(mc.bias.value.numpy()))
+
+
 def rand_data(batch=8, in_dim=16, out_dim=8, seed=101):
     seed_all(seed)
     x = np.random.randn(batch, in_dim).astype(np.float32)
@@ -171,6 +199,23 @@ def cross_entropy_test(shape=(8, 5), seed=103):
     compare(logit_m.grad.numpy(), logit_t.grad.numpy())
 
 
+def cross_entropy_ignore_index_test(seed=109):
+    seed_all(seed)
+    logits = np.random.randn(6, 5).astype(np.float32)
+    targets = np.array([0, 2, -100, 4, 1, -100], dtype=np.int64)
+    onehot = np.eye(5, dtype=np.float32)[np.where(targets == -100, 0, targets)]
+    # mark ignored rows as ignore class in one-hot? not needed; use class-index path
+    ce = nn.CrossEntropyLoss(ignore_index=-100)
+    logit_t = torch.tensor(logits, requires_grad=True)
+    logit_m = Tensor(logits, requires_grad=True)
+    tloss = torch.nn.functional.cross_entropy(logit_t, torch.tensor(targets), ignore_index=-100)
+    mloss = ce.forward(logit_m, Tensor(targets))
+    np.testing.assert_allclose(mloss.numpy(), tloss.item(), atol=1e-5, rtol=1e-3)
+    tloss.backward()
+    mloss.backward()
+    compare(logit_m.grad.numpy(), logit_t.grad.numpy())
+
+
 def binary_cross_entropy_test(shape=(4, 3), seed=104):
     seed_all(seed)
     prob = np.random.uniform(0.1, 0.9, size=shape).astype(np.float32)
@@ -200,6 +245,7 @@ class TestNN(unittest.TestCase):
     def test_cross_entropy(self):
         cross_entropy_test()
         cross_entropy_test((16, 3))
+        cross_entropy_ignore_index_test()
 
     def test_binary_cross_entropy(self):
         binary_cross_entropy_test()
@@ -406,6 +452,163 @@ class TestNN(unittest.TestCase):
             mlosses.append(ml.numpy()[0])
         np.testing.assert_allclose(mlosses, tlosses, atol=1e-4)
         np.testing.assert_allclose(cnn_state(m), torch_cnn_state(t), atol=1e-4)
+
+
+class TestAttention(unittest.TestCase):
+
+    def test_mha(self):
+        """MultiHeadAttention forward + grads vs torch.nn.MultiheadAttention."""
+        batch, seq, d_model, heads = 2, 5, 8, 2
+        seed_all(105)
+        qkv = [
+            np.random.randn(batch, seq, d_model).astype(np.float32)
+            for _ in range(3)
+        ]
+
+        mha = nn.MultiHeadAttention(d_model, heads)
+        torch_mha = torch.nn.MultiheadAttention(
+            d_model, heads, bias=True, batch_first=True
+        )
+        sync_mha(mha, torch_mha, d_model)
+
+        Tensor.training = False  # disable dropout for a deterministic comparison
+        mq, mk, mv = [Tensor(x, requires_grad=True) for x in qkv]
+        tq, tk, tv = [torch.tensor(x, requires_grad=True) for x in qkv]
+
+        mout = mha(mq, mk, mv)
+        tout, _ = torch_mha(tq, tk, tv, need_weights=False)
+        compare(mout.numpy(), tout.detach().numpy())
+
+        mout.square().mean().backward()
+        tout.square().mean().backward()
+
+        for mi, ti in zip((mq, mk, mv), (tq, tk, tv)):
+            compare(mi.grad.numpy(), ti.grad.numpy())
+        for i in range(3):
+            compare(
+                mha.linears[i].weight.value.grad.numpy(),
+                torch_mha.in_proj_weight.grad[i * d_model : (i + 1) * d_model].numpy().T,
+            )
+            compare(
+                mha.linears[i].bias.value.grad.numpy(),
+                torch_mha.in_proj_bias.grad[i * d_model : (i + 1) * d_model].numpy(),
+            )
+        compare(
+            mha.linears[3].weight.value.grad.numpy(),
+            torch_mha.out_proj.weight.grad.numpy().T,
+        )
+        compare(
+            mha.linears[3].bias.value.grad.numpy(),
+            torch_mha.out_proj.bias.grad.numpy(),
+        )
+
+    def test_mha_mask(self):
+        """MultiHeadAttention padding mask (True = ignore) vs key_padding_mask."""
+        batch, seq, d_model, heads = 2, 5, 8, 2
+        seed_all(106)
+        qkv = [
+            np.random.randn(batch, seq, d_model).astype(np.float32)
+            for _ in range(3)
+        ]
+        key_mask = np.ones((batch, seq), dtype=bool)
+        key_mask[:, -1] = False  # mask out the last key of every sequence
+
+        mha = nn.MultiHeadAttention(d_model, heads)
+        torch_mha = torch.nn.MultiheadAttention(
+            d_model, heads, bias=True, batch_first=True
+        )
+        sync_mha(mha, torch_mha, d_model)
+
+        Tensor.training = False
+        mout = mha(
+            *[Tensor(x) for x in qkv], mask=key_mask.reshape(batch, 1, 1, seq)
+        )
+        tout, _ = torch_mha(
+            *[torch.tensor(x) for x in qkv],
+            key_padding_mask=torch.tensor(key_mask),
+            need_weights=False,
+        )
+        compare(mout.numpy(), tout.detach().numpy())
+
+
+
+class TestConv2d(unittest.TestCase):
+
+    def _check(self, bias=True, stride=1, padding=0, dilation=1, seed=107):
+        batch, cin, cout, size = 2, 3, 4, 8
+        seed_all(seed)
+        m = nn.Conv2d(
+            cin,
+            cout,
+            3,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            bias=bias,
+        )
+        t = torchnn.Conv2d(
+            cin,
+            cout,
+            3,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            bias=bias,
+        )
+        sync_conv(m, t)
+
+        x = np.random.randn(batch, cin, size, size).astype(np.float32)
+        mx = Tensor(x, requires_grad=True)
+        tx = torch.tensor(x, requires_grad=True)
+
+        mout = m(mx)
+        tout = t(tx)
+        compare(mout.numpy(), tout.detach().numpy(), atol=1e-4)
+
+        mout.square().mean().backward()
+        tout.square().mean().backward()
+        compare(mx.grad.numpy(), tx.grad.numpy(), atol=1e-4)
+        compare(m.weight.value.grad.numpy(), t.weight.grad.numpy(), atol=1e-4)
+        if bias:
+            compare(m.bias.value.grad.numpy(), t.bias.grad.numpy(), atol=1e-4)
+
+    def test_conv2d(self):
+        self._check(bias=True)
+        self._check(bias=False)
+        self._check(bias=True, stride=2)
+        self._check(bias=True, padding=2, dilation=2)
+
+
+class TestPooling(unittest.TestCase):
+
+    def _check(self, module_cls, torch_fn, kernel_size, seed=108):
+        batch, channels, size = 2, 3, 8
+        seed_all(seed)
+        x = np.random.randn(batch, channels, size, size).astype(np.float32)
+        mx = Tensor(x, requires_grad=True)
+        tx = torch.tensor(x, requires_grad=True)
+
+        mout = module_cls(kernel_size)(mx)
+        tout = torch_fn(tx, kernel_size=kernel_size)
+        compare(mout.numpy(), tout.detach().numpy())
+
+        mout.square().mean().backward()
+        tout.square().mean().backward()
+        compare(mx.grad.numpy(), tx.grad.numpy())
+
+    def test_max_pool2d(self):
+        for kernel_size in [(2, 2), (2, 3), (3, 3)]:
+            with self.subTest(kernel_size=kernel_size):
+                self._check(
+                    nn.MaxPool2d, torch.nn.functional.max_pool2d, kernel_size
+                )
+
+    def test_avg_pool2d(self):
+        for kernel_size in [(2, 2), (2, 3), (3, 3)]:
+            with self.subTest(kernel_size=kernel_size):
+                self._check(
+                    nn.AvgPool2d, torch.nn.functional.avg_pool2d, kernel_size
+                )
 
 
 if __name__ == "__main__":
