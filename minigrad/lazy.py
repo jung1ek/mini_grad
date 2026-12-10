@@ -47,9 +47,12 @@ class LazyBuffer:
     )
 
     # for caching.
-    def __new__(cls, shape, device, op_type, op):
+    def __new__(cls, shape=None, device=None, op_type=None, op=None):
+        # pickle support
+        if shape is None and device is None and op_type is None and op is None:
+            return super().__new__(cls)
         # NOTE we dont cache load ops.
-        if op_type == LoadOps or op.op in LoadOps:
+        if op_type == LoadOps or (op is not None and op.op in LoadOps):
             # init with new values.
             return super().__new__(cls)
         # creating key for cache dict.
@@ -72,6 +75,21 @@ class LazyBuffer:
         self.realized = None  # DeviceBuffer; computed data
         self.children = None  # Other lazy Buffer; for creating computational graph.
 
+        if not LAZY:
+            self.realize()
+
+    def __getstate__(self):
+        return {"shape": self.shape, "device": self.device, "data": self.toCPU()}
+
+    def __setstate__(self, state):
+        data = state["data"]
+        device = state["device"]
+        self.op_type = LoadOps
+        self.shape = tuple(data.shape)
+        self.op = LazyOp(LoadOps.FROMCPU, (), data)
+        self.device = device
+        self.realized = None
+        self.children = None
         if not LAZY:
             self.realize()
 
@@ -275,7 +293,3 @@ class LazyBuffer:
                 (p[0] + padding[i][0], p[1] + padding[i][0]) for i, p in enumerate(arg)
             ),
         )
-
-    def elementwise_op(op, *srcs):
-        srcs = None
-        return LazyBuffer
