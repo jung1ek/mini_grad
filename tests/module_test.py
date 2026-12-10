@@ -8,11 +8,12 @@ class TestMoudule(unittest.TestCase):
     def test_module(self):
         import minigrad
         from minigrad import nn
+
         assert minigrad.__name__ == "minigrad"
 
         # parameters
-        param1 = minigrad.Tensor([1,2,3])
-        param2 = minigrad.Tensor([1,1,0])
+        param1 = minigrad.Tensor([1, 2, 3])
+        param2 = minigrad.Tensor([1, 1, 0])
         param3 = nn.Parameter(minigrad.Tensor([0]))
 
         class TestMoudle1(nn.Module):
@@ -68,3 +69,89 @@ class TestMoudule(unittest.TestCase):
             new_param = param + 2
             param.update(new_param)
             param.data.all() == new_param.data.all()
+
+    def test_module_list(self):
+        from minigrad import nn
+
+        module_list = nn.ModuleList((nn.Linear(2, 2), nn.Linear(3, 3)))
+
+        assert len(module_list.modules) == 2
+        assert isinstance(module_list[0], nn.Linear)
+        assert isinstance(module_list[1], nn.Linear)
+        assert module_list[0].weight.data.shape == (2, 2)
+        assert module_list[1].weight.data.shape == (3, 3)
+        for module in module_list:
+            assert isinstance(module, nn.Module)
+
+    def test_state_dict(self):
+        from minigrad import nn
+
+        class TestModule(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.linear1 = nn.Linear(2, 2)
+                self.linear2 = nn.Linear(2, 2)
+
+        module = TestModule()
+        state_dict = module.state_dict()
+
+        assert isinstance(state_dict, dict)
+        # whole state includes params/buffers/modules/attrs
+        assert "params" in state_dict and "modules" in state_dict
+        assert set(state_dict["modules"].keys()) == {"linear1", "linear2"}
+        assert set(state_dict["modules"]["linear1"]["params"].keys()) == {"weight", "bias"}
+
+        # load from flat param dict (backward compat)
+        new_state_dict = {
+            "linear1.weight": nn.Tensor([[1.0, 2.0], [3.0, 4.0]]),
+            "linear1.bias": nn.Tensor([1.0, 2.0]),
+            "linear2.weight": nn.Tensor([[5.0, 6.0], [7.0, 8.0]]),
+            "linear2.bias": nn.Tensor([3.0, 4.0]),
+        }
+        module.load_state_dict(new_state_dict)
+        updated_state_dict = module.state_dict()
+        for name, param in module.named_parameters():
+            assert (param.data == new_state_dict[name].data).all()
+
+        # nested modules
+        class TestModule2(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.module1 = TestModule()
+                self.module2 = TestModule()
+                self.linear1 = nn.Linear(2, 2)
+
+        module2 = TestModule2()
+        state_dict2 = module2.state_dict()
+        assert isinstance(state_dict2, dict)
+        assert len(list(module2.named_parameters())) == 10
+
+        class TestModule3(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.module1 = TestModule()
+                self.module2 = TestModule()
+                self.linear1 = nn.Linear(2, 2)
+
+        module3 = TestModule3()
+        module3.load_state_dict(state_dict2)
+        for (n1, p1), (n2, p2) in zip(module2.named_parameters(), module3.named_parameters()):
+            assert n1 == n2
+            assert (p1.numpy() == p2.numpy()).all()
+
+        # torch-like save/load whole state (including non-parameter attrs) into existing object
+        import os, tempfile
+        import minigrad
+        module2.some_attr = 42
+        module2.linear1.extra = {"hello": "world"}
+        path = os.path.join(tempfile.gettempdir(), "minigrad_state.pkl")
+        minigrad.save(module2, path)
+        fresh = TestModule2()
+        minigrad.load(path, fresh)
+        for (n1, p1), (n2, p2) in zip(module2.named_parameters(), fresh.named_parameters()):
+            assert n1 == n2
+            assert (p1.numpy() == p2.numpy()).all()
+        assert fresh.some_attr == 42
+        assert fresh.linear1.extra == {"hello": "world"}
