@@ -77,7 +77,7 @@ class RCPUBuffer:
         
         if op is MovementOps.MASKED_FILL:
             assert out_shape == x.shape and arg[0].shape == out_shape
-            ret_data = rust_backend.masked_fill(x.f_data,x.stride,arg[0].ravel(),arg[1],out_shape)
+            ret_data = rust_backend.masked_fill(x.f_data,x.stride,arg[0].numpy().ravel(),arg[1],out_shape)
             return RCPUBuffer(ShapeTracker(out_shape,gen_stride(out_shape)),ret_data)
         
         if op is MovementOps.PAD:
