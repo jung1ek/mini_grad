@@ -7,7 +7,12 @@ dependencies = [
     "pip>=26.2.1",
     "pyopencl>=2026.1.4",
     "tqdm>=4.70.0",
+    "loguru>=0.8.0",
+    "rust_backend"
 ]
+
+[tool.uv.sources]
+rust_backend = { path = "./rust_backend", editable = true }
 
 [build-system]
 requires = ["setuptools","wheel"]
@@ -15,6 +20,7 @@ build-backend = "setuptools.build_meta"
 
 [dependency-groups]
 dev = ["pytest", "torch>=2.13.0"]
+experiments = ["tokenizers>=0.23.3","datasets>=5.2.0","matplotlib>=3.11.2","notebook==6.2.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]
