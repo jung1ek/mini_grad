@@ -7,12 +7,18 @@ import functools, inspect, importlib, itertools
 import numpy as np
 
 from minigrad.lazy import LazyBuffer
-from minigrad.helpers import gen_stride
+from minigrad.helpers import gen_stride, broadcast_shapes
+
+
+# The old expand-multiply-sum matmul materializes a (..., M, N, K) tensor. Above
+# this many elements (~64 MB for float32) use the fused DOT op instead.
+MATMUL_FUSED_THRESHOLD = 2**24
 
 
 # other is np.array while doing the broad cast [other] so, this add extra 1 dim
 class Tensor:
     training: bool
+    grad_enabled: bool = True
     def __init__(self,data,device=None,requires_grad=None,dtype=None):
         if isinstance(data,list):
             data = np.array(data,dtype=np.float32)
@@ -77,6 +83,9 @@ class Tensor:
     def detach(self): return Tensor(self.lazydata,device=self.device,requires_grad=False)
     def numpy(self): return np.array(self.lazydata.toCPU())
     def requires_grad_(self,value: bool): self.requires_grad=value; return self
+
+    @classmethod
+    def no_grad(cls): return _NoGrad()
 
     @classmethod
     def rand(cls,shape: tuple)-> Tensor:
@@ -197,29 +206,9 @@ class Tensor:
     def backward(self):
         # Implicit gradient creation (assumes scalar output).
         assert self.shape == (1,) or self.shape == (), "Backward can only be called on scalar tensors."
-        self.grad = Tensor([1] if self.shape == (1,) else np.array(1.0),requires_grad=False,device=self.device)  # Initial gradient (dy/dy = 1)
+        seed = Tensor([1] if self.shape == (1,) else np.array(1.0),requires_grad=False,device=self.device)  # Initial gradient (dy/dy = 1)
+        _run_backward([self], [seed])
 
-        for node in reversed(self.deepwalk()):  # Process nodes in reverse topological order.
-            if not any(x.requires_grad for x in node._ctx.parents):
-                continue  # Skip if no parents require gradients.
-
-            assert node.grad is not None, f"Gradient not found for node {node}"
-
-            # Compute gradients via the backward pass of the operation.
-            grads = node._ctx.backward(node.grad.lazydata)  # Returns gradients for parents.
-
-            # Convert gradients to Tensors (handles single/multiple parents).
-            grads = [Tensor(g, device=self.device, requires_grad=False) if g is not None else None
-                    for g in ([grads] if len(node._ctx.parents) == 1 else grads)]
-
-            # Accumulate gradients for each parent.
-            for t, g in zip(node._ctx.parents, grads):
-                if g is not None and t.requires_grad:
-                    assert g.shape==t.shape, f"grad shape must match tensor shape in {self._ctx!r}, {g.shape!r} != {t.shape!r}"
-                    t.grad = g if t.grad is None else (t.grad + g)  # Gradient accumulation.
-            # for graph visual; comment it
-            del node._ctx
-    
     def __getitem__(self,value):
         # tensor / integer-array index: embedding[token_ids] -> gather along dim 0
         if isinstance(value, (Tensor, np.ndarray)):
@@ -549,15 +538,51 @@ class Tensor:
         return Tensor(self.data == other,device=None,requires_grad=False)
     def __hash__(self): return id(self)
 
-    def matmul(self: Tensor,other: Tensor)-> Tensor:
-        # broad cast, multiply and sum over axis.
-        x,y,dx,dy = self,other,len(self.shape),len(other.shape)
-        assert (dx>0 and dy>0),"Must be 1d"
-        assert x.shape[-1] == y.shape[axis_y:=-min(len(y.shape),2)],"Cannot matmul shapes."
+    @staticmethod
+    def _matmul_intermediate_size(a: Tensor, b: Tensor) -> int:
+        # elements of the (..., M, N, K) tensor the expand path would create.
+        M = a.shape[-2] if a.ndim >= 2 else 1
+        K = a.shape[-1]
+        N = b.shape[-1] if b.ndim >= 2 else 1
+        a_batch = a.shape[:-2] if a.ndim >= 2 else ()
+        b_batch = b.shape[:-2] if b.ndim >= 2 else ()
+        return math.prod(broadcast_shapes(a_batch, b_batch)) * M * N * K
+
+    def _matmul_expand(self: Tensor, other: Tensor) -> Tensor:
+        # broad cast, multiply and sum over axis (kept for small matmuls).
+        x, y, dx, dy = self, other, len(self.shape), len(other.shape)
+        assert (dx > 0 and dy > 0), "Must be 1d"
+        assert x.shape[-1] == y.shape[axis_y := -min(len(y.shape), 2)], "Cannot matmul shapes."
         """equivalen to if w.ndim == 1:axis_w = -1 else:axis_w = -2"""
-        x = x.reshape(*x.shape[0:-1],*[1]*min(dx-1,dy-1,1),x.shape[-1])
-        y = y.reshape(*y.shape[0:-2],*[1]*min(dx-1,dy-1,1),*y.shape[axis_y:]).transpose(-1,axis_y)
-        return (x*y).sum(axis=-1)
+        x = x.reshape(*x.shape[0:-1], *[1] * min(dx - 1, dy - 1, 1), x.shape[-1])
+        y = y.reshape(*y.shape[0:-2], *[1] * min(dx - 1, dy - 1, 1), *y.shape[axis_y:]).transpose(-1, axis_y)
+        return (x * y).sum(axis=-1)
+
+    def _matmul_fused(self: Tensor, other: Tensor) -> Tensor:
+        # fused contraction over the last dims; avoids the O(..., M, N, K)
+        # intermediate of an expand-multiply-sum (the source of the big OOM).
+        a, b = self, other
+        a_was_1d, b_was_1d = a.ndim == 1, b.ndim == 1
+        if a_was_1d:
+            a = a.reshape(1, a.shape[0])
+        if b_was_1d:
+            b = b.reshape(b.shape[0], 1)
+        if a.shape[-1] != b.shape[-2]:
+            raise ValueError(f"Cannot matmul shapes {self.shape} and {other.shape}")
+        out = Tensor._dot.apply(a, b)
+        if a_was_1d and b_was_1d:
+            out = out.reshape(())
+        elif a_was_1d:
+            out = out.reshape(*out.shape[:-2], out.shape[-1])
+        elif b_was_1d:
+            out = out.reshape(*out.shape[:-1])
+        return out
+
+    def matmul(self: Tensor, other: Tensor) -> Tensor:
+        # small -> old expand-multiply-sum (stays lazy/fused); heavy -> DOT.
+        if self._matmul_intermediate_size(self, other) > MATMUL_FUSED_THRESHOLD:
+            return self._matmul_fused(other)
+        return self._matmul_expand(other)
 
     dot = matmul
 
@@ -622,7 +647,77 @@ class Tensor:
     def tanh(self): return 2.0 * ((2.0*self).sigmoid())-1.0
     def gelu(self): return 0.5 * self * (1 + (self * 0.7978845608 * (1+0.044715 * self * self)).tanh())
 
+def _run_backward(outputs: List[Tensor], output_grads: List[Tensor]):
+    # topo-sort the union of all output graphs (dedup by id)
+    visited, nodes = set(), []
+    def _walk(node):
+        if id(node) in visited:
+            return
+        visited.add(id(node))
+        if node._ctx:
+            for child in node._ctx.parents:
+                _walk(child)
+        nodes.append(node)
+    for out in outputs:
+        _walk(out)
+
+    # seed output gradients
+    for out, g in zip(outputs, output_grads):
+        if g is None:
+            continue
+        if not isinstance(g, Tensor):
+            g = Tensor(g, device=out.device, requires_grad=False)
+        out.grad = g if out.grad is None else (out.grad + g)
+
+    for node in reversed(nodes):  # Process nodes in reverse topological order.
+        if node._ctx is None:
+            continue
+        if not any(x.requires_grad for x in node._ctx.parents):
+            node.grad = None
+            del node._ctx
+            continue  # Skip if no parents require gradients.
+
+        assert node.grad is not None, f"Gradient not found for node {node}"
+
+        # Compute gradients via the backward pass of the operation.
+        grads = node._ctx.backward(node.grad.lazydata)  # Returns gradients for parents.
+
+        # Convert gradients to Tensors (handles single/multiple parents).
+        grads = [Tensor(g, device=node.device, requires_grad=False) if g is not None else None
+                for g in ([grads] if len(node._ctx.parents) == 1 else grads)]
+
+        # Accumulate gradients for each parent. Keep them lazy here so ops can
+        # still fuse, then drop this node's grad: every consumer has already run.
+        for t, g in zip(node._ctx.parents, grads):
+            if g is not None and t.requires_grad:
+                assert g.shape==t.shape, f"grad shape must match tensor shape in {node._ctx!r}, {g.shape!r} != {t.shape!r}"
+                t.grad = g if t.grad is None else (t.grad + g)  # Gradient accumulation.
+        node.grad = None
+        # for graph visual; comment it
+        del node._ctx
+
+    # Materialize the leaf gradients (only leaves still have a grad now). If they
+    # stayed lazy, each would keep the whole network's expression graph alive and
+    # the optimizer would recompute/retain it -- the original memory spike.
+    for node in nodes:
+        if node.grad is not None:
+            node.grad.realize()
+
+
 # act as the context
+class _NoGrad:
+    # forward-only context: skip autograd bookkeeping so intermediates (and
+    # their saved tensors) can be freed as soon as they are consumed.
+    def __enter__(self):
+        self._prev = Tensor.grad_enabled
+        Tensor.grad_enabled = False
+        return self
+
+    def __exit__(self, *exc):
+        Tensor.grad_enabled = self._prev
+        return False
+
+
 class Function:
     def __init__(self,device:str,*tensors:Tensor):
         self.device = device
@@ -631,6 +726,8 @@ class Function:
 
         self.need_input_grad = [t.requires_grad for t in self.parents]
         self.requires_grad = True if any(self.need_input_grad) else False
+        if not Tensor.grad_enabled:
+            self.requires_grad = False
     
     def save_for_backward(self,*x):
         self.saved_tensors.extend(x)
