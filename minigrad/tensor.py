@@ -515,19 +515,21 @@ class Tensor:
     
     def var(self,axis=None,keepdim=False):
         mean = self.mean(axis=axis,keepdim=keepdim)
-        diff = (self-mean)**2
-        return diff.mean(axis=axis,keepdim=keepdim)
+        diff = self-mean
+        return (diff*diff).mean(axis=axis,keepdim=keepdim)
     
     def std(self,axis=None,keepdim=False):
         var = self.var(axis=axis,keepdim=keepdim)
         return var.sqrt()
     
     @staticmethod
-    def triu(*shape): return Tensor(np.tril(np.ones(shape),k=0),device=None,requires_grad=False)
-    # Fills elements of self tensor with value where mask is True. (pytorch.org)
+    def triu(*shape): return Tensor(np.triu(np.ones(shape),k=0),device=None,requires_grad=False)
     def masked_fill_(self,mask,value):
+        """Fills elements of self tensor with value where mask is True. (pytorch.org)"""
+        if isinstance(mask,Tensor):
+            mask = mask.numpy()
         mask = np.broadcast_to(mask, self.shape)
-        mask = Tensor(mask,dtype=np.bool)
+        mask = Tensor(mask,dtype=np.bool_)
         assert mask.shape==self.shape
         return self.masked_fill.apply(self,mask=mask,value=value)
     
