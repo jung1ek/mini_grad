@@ -8,7 +8,7 @@ UnaryOps = Enum("UnaryOps",["RELU","EXP","RECIPROCAL","LOG","NEG","SIGN","NOOP"]
 LoadOps = Enum("LoadOps",["FROMCPU"])
 MovementOps = Enum("MovementOps",["EXPAND","RESHAPE","PERMUTE","STRIDED","PAD","SHRINK","MASKED_FILL","FLIP"])
 ReduceOps = Enum("ReduceOps",["SUM","MAX"])
-ProcessingOps = Enum("ProcessingOps",["CONV1D","CONV"])
+ProcessingOps = Enum("ProcessingOps",["CONV1D","CONV","DOT"])
 
 Op = Union[LoadOps,UnaryOps,BinaryOps]
 OpType = Union[Type[BinaryOps],Type[UnaryOps],Type[LoadOps],Type[ReduceOps]]
@@ -19,7 +19,6 @@ class LazyOp(NamedTuple):
     src: Tuple[Any,...] # LazyBuffer
     arg: Any = None
 
-#TODO visualiztion of tree execution
 class GenericExecAST:
      # recursively execute the tree from srcs to the final node.
     @classmethod
