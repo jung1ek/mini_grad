@@ -1,7 +1,32 @@
 from collections import namedtuple
 from minigrad.ops import LazyOp, ReduceOps
+
+
+def broadcast_shapes(*shapes):
+    """NumPy-style broadcasting of shape tuples (right aligned)."""
+
+    if not shapes:
+        return ()
+    ndim = max(len(s) for s in shapes)
+    padded = [(1,) * (ndim - len(s)) + tuple(s) for s in shapes]
+    out = []
+    for dims in zip(*padded):
+        size = 1
+        for d in dims:
+            if d == 1:
+                continue
+            if size == 1:
+                size = d
+            elif size != d:
+                raise ValueError(f"shapes {shapes} are not broadcastable")
+        out.append(size)
+    return tuple(out)
+
+
 # normalized the axes
 def normalize_axis(axis, ndim):
+    """Normalize axis indices to be non-negative and within the number of dimensions."""
+
     if axis is None:
         return tuple(range(ndim))
     if isinstance(axis, int):
@@ -10,6 +35,10 @@ def normalize_axis(axis, ndim):
 
 # add 1 dims to the reduced axes, for keepdim false, 
 def keepdim_shape_from_reduced(out_shape, axes, ndim):
+    """Given the output shape of a reduction operation, the axes that were reduced,
+    and the original number of dimensions, return the shape with size-1 dimensions
+    inserted at the reduced axes (for keepdim=True)."""
+
     shape = list(out_shape)
     for ax in sorted(axes):
         shape.insert(ax, 1)
@@ -18,12 +47,15 @@ def keepdim_shape_from_reduced(out_shape, axes, ndim):
 
 # axis based on the old shape and new shape
 def shape_to_axis(old_shape, new_shape):
-  assert len(old_shape) == len(new_shape), "reduce shapes must have same dimensions"
-  return tuple([i for i,(a,b) in enumerate(zip(old_shape, new_shape)) if a != b])
+    """Given an old shape and a new shape (after reduction), return the axes that were reduced."""
+
+    assert len(old_shape) == len(new_shape), "reduce shapes must have same dimensions"
+    return tuple([i for i,(a,b) in enumerate(zip(old_shape, new_shape)) if a != b])
 
 # new shape based on the axis to sum
 def reduce_shape(shape, axis,keepdim=False):
-    
+    """Given a shape and an axis (or axes) to reduce, return the new shape."""
+
     # convert axis in to list of axes
     ndim = len(shape)
     if axis is None:
@@ -41,10 +73,12 @@ def reduce_shape(shape, axis,keepdim=False):
         new_shape = [shape[i] for i in range(ndim) if i not in axes]
     return tuple(new_shape)
 
-# def reduce_shape(shape, axis): return tuple(1 if i in axis else shape[i] for i in range(len(shape)))
-
+# Arguments for convolution operations, encapsulated in a named tuple for clarity.
 ConvArgs = namedtuple("ConvArgs",['H', 'W', 'groups', 'rcout', 'cin', 'oy', 'ox', 'iy', 'ix', 'sy', 'sx', 'bs', 'cout', 'py', 'py_', 'px', 'px_', 'dy', 'dx', 'out_shape'])
 def get_conv_args(x_shape, w_shape, stride=1, groups=1, padding=0, dilation=1, out_shape=None):
+    """Given the input tensor shape, weight tensor shape, and convolution parameters, 
+    return a ConvArgs namedtuple containing the computed convolution parameters."""
+
     cout,cin,H,W = w_shape
     sy,sx = (stride, stride) if isinstance(stride, int) else stride
     if not isinstance(padding, int) and len(padding) == 4:
@@ -56,12 +90,10 @@ def get_conv_args(x_shape, w_shape, stride=1, groups=1, padding=0, dilation=1, o
     bs,cin_,iy,ix = x_shape
 
     # this can change px_ and py_ to make the out_shape right
-    # TODO: copy padding names from http://nvdla.org/hw/v1/ias/unit_description.html
     if out_shape is not None:
         py_ = (out_shape[2] - 1) * sy + 1 + dy * (H-1) - iy - py
         px_ = (out_shape[3] - 1) * sx + 1 + dx * (W-1) - ix - px
 
-    # TODO: should be easy to support asymmetric padding by changing output size
     # output spatial size, (h,w)
     oy = (iy + py + py_ - dy * (H-1) - 1)//sy + 1
     ox = (ix + px + px_ - dx * (W-1) - 1)//sx + 1
@@ -71,24 +103,28 @@ def get_conv_args(x_shape, w_shape, stride=1, groups=1, padding=0, dilation=1, o
     return ConvArgs(H, W, groups, cout//groups, cin, oy, ox, iy, ix, sy, sx, bs, cout, py, py_, px, px_, dy, dx, (bs, cout, oy, ox))
 
 
-# ============================================================
-# GPU Shape helpers and opencl kernal index gen
-# ============================================================
+# ----- GPU Shape helpers and opencl kernal index gen ----
 
 def is_contiguous(shape, stride):
     """Check if tensor is contiguous (C-order)"""
+
     if not stride:
         return True
     expected_stride = gen_stride(shape)
     return tuple(stride) == tuple(expected_stride)
 
 def gen_stride(shape):
+    """Generate C-order strides for a given shape."""
+
     stride = [1] * len(shape)
     for i in range(len(shape)-2, -1, -1):
         stride[i] = stride[i+1] * shape[i+1]
     return tuple(stride)
 
 def stride_broadcast(orig_shape, target_shape, orig_stride):
+    """Given an original shape and stride, and a target broadcasted shape,
+    return the new stride that corresponds to the broadcasted shape."""
+
     assert len(orig_shape) == len(target_shape) == len(orig_stride)
     out = []
     for os, ts, st in zip(orig_shape, target_shape, orig_stride):
@@ -102,6 +138,8 @@ def stride_broadcast(orig_shape, target_shape, orig_stride):
     return tuple(out)
 
 def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix="",out_shape=None,gid_var="gid"):
+    """Generate C-like indexing code for a tensor, with optional reduction axes."""
+
     reduce_axes = reduce_axes or []
     code = []
     
@@ -158,14 +196,14 @@ def gen_index(buf,shape, strides, name, reduce_axes=None, reduce_var="r", prefix
     code.append(f"int {name}_idx = {expr};")
     return code
 
-def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_var="r",
-                           prefix="", out_shape=None, gid_var="gid"):
+def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_var="r",prefix="", out_shape=None, gid_var="gid"):
     """
     Generate C-like indexing code for a tensor, with optional reduction axes
     and optional padding (out-of-bounds values return 0.0f).
     
     padding: list of tuples [(pad_before_dim0, pad_after_dim0), ...] same length as shape
     """
+
     reduce_axes = reduce_axes or []
             
     code = []
@@ -245,11 +283,6 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
     base = getattr(buf, "base_offset", 0)
     expr = " + ".join(expr_terms) + (f" + {base}" if base else "")
 
-    # import math
-    # if len(shape) == 0 or math.prod(shape) == 1:
-    #     code.append(f"int {name}_idx = 0;")
-    # else:
-    #     code.append(f"int {name}_idx = {expr};")
     code.append(f"int {name}_idx = {expr};")
     
     if hasattr(buf,"padding"):
@@ -263,6 +296,9 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
     return code
 
 def find_reduce(node, shape):
+    """Recursively search for a reduction operation in the computation graph starting from `node`.
+    Returns a tuple of (reduce_node, reduce_shape) if found, otherwise (None, None)."""
+
     if not isinstance(node, LazyOp):
         return None, None
     
@@ -284,8 +320,12 @@ def find_reduce(node, shape):
         return node, shape
     return None, None
 
-# broken
+
 def replace_node(node, target, replacement):
+    """Recursively replace a target node in the computation graph with a replacement node.
+    This function traverses the graph starting from `node`, and replaces any occurrence of 
+    `target` with `replacement`. It returns a new graph with the replacement applied."""
+    
     if node is target:
         return replacement
     if not hasattr(node, "src"):

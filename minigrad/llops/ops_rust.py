@@ -1,5 +1,5 @@
 import numpy as np
-from minigrad.ops import LazyOp, BinaryOps, UnaryOps, ReduceOps, MovementOps
+from minigrad.ops import LazyOp, BinaryOps, UnaryOps, ReduceOps, MovementOps, ProcessingOps
 import rust_backend
 from minigrad.helpers import gen_stride, stride_broadcast
 import math
@@ -42,6 +42,11 @@ class RCPUBuffer:
             ret = srcs[0].reduce_op(out_shape,ast.op,ast.arg[0])
         elif ast.op in MovementOps:
             ret = srcs[0].movement_op(out_shape,ast.op,ast.arg)
+        elif ast.op in ProcessingOps:
+            if ast.op is ProcessingOps.DOT:
+                ret = srcs[0].dot(srcs[1])
+            else:
+                raise NotImplementedError(f"{ast.op}")
         else:
             raise NotImplementedError(f"{ast.op}")
         return ret
@@ -68,6 +73,12 @@ class RCPUBuffer:
         assert math.prod(x.st.shape) == math.prod([x.st.shape[ax] for ax in axes]+list(out_shape))
         ret_data = fn_to_rfn[op](x.f_data,x.shape,x.stride,out_shape,axes)
         return RCPUBuffer(ShapeTracker(out_shape,gen_stride(out_shape)),ret_data)
+
+    def dot(x, y):
+        # fused contraction: realise both operands and use numpy's matmul
+        # (memory stays proportional to the true operand/result sizes).
+        a, b = x.toCPU(), y.toCPU()
+        return RCPUBuffer.fromCPU(np.matmul(a, b).astype(np.float32))
     
     def movement_op(x,out_shape,op,arg):
         if op is MovementOps.PERMUTE:

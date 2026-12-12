@@ -13,12 +13,14 @@ from minigrad.ops import (
     MovementOps,
     LoadOps,
     OpType,
+    ProcessingOps,
 )
 from minigrad.helpers import (
     gen_index_with_padding,
     gen_stride,
     is_contiguous,
     stride_broadcast,
+    broadcast_shapes,
 )
 from minigrad.helpers import find_reduce, replace_node
 
@@ -142,6 +144,13 @@ class GPUBuffer(ExplicitExecAST):
 
     @classmethod
     def exec_ast(cls, ast: LazyOp, out_shape):
+        # DOT is a batched matmul; lower it to the (already fused) expand ->
+        # multiply -> reduce graph so the GPU never materialises (..., M, N, K).
+        if isinstance(ast, LazyOp) and ast.op in ProcessingOps:
+            if ast.op is ProcessingOps.DOT:
+                return cls._lower_dot(*ast.src).realize()
+            raise NotImplementedError(f"{ast.op}")
+
         # Build the fused kernel state (instance-local; no shared class state).
         kb = KernelBuilder()
         cls.tmp_id = 0
@@ -193,6 +202,10 @@ class GPUBuffer(ExplicitExecAST):
                     buf = GPUBuffer(src.shape, src.stride, "r", src.buf)
                     s = register(buf)
                     return f"{s}[{s}_idx]", buf
+                # a processing op (e.g. DOT) cannot be inlined into the fused
+                # elementwise kernel; realise it as a separate pass first.
+                if isinstance(x.op, LazyOp) and x.op.op in ProcessingOps:
+                    raise NeedRealize(x)
                 # continue recursion into the realized subtree
                 return walk(x.op)
             assert type(x) == LazyOp
@@ -483,6 +496,41 @@ class GPUBuffer(ExplicitExecAST):
                 "out[gid] = acc;",
                 "}",
             ]
+        )
+
+    @staticmethod
+    def _lower_dot(a, b):
+        # Rebuild the matmul as reshape -> broadcast -> mul -> sum(-1) on the
+        # LazyBuffer graph. The GPU scheduler fuses that into one reduce kernel
+        # (output-per-workitem), so only the (..., M, N) result is allocated.
+        k = a.shape[-1]
+        x = a.movement_op(
+            MovementOps.RESHAPE, tuple(a.shape[:-1]) + (1, k)
+        )
+        y = b.movement_op(
+            MovementOps.RESHAPE,
+            tuple(b.shape[:-2]) + (1,) + tuple(b.shape[-2:]),
+        )
+        y = y.movement_op(
+            MovementOps.PERMUTE,
+            tuple(range(len(y.shape) - 2)) + (len(y.shape) - 1, len(y.shape) - 2),
+        )
+        ndim = max(len(x.shape), len(y.shape))
+        if len(x.shape) < ndim:
+            x = x.movement_op(
+                MovementOps.RESHAPE,
+                (1,) * (ndim - len(x.shape)) + tuple(x.shape),
+            )
+        if len(y.shape) < ndim:
+            y = y.movement_op(
+                MovementOps.RESHAPE,
+                (1,) * (ndim - len(y.shape)) + tuple(y.shape),
+            )
+        shape = broadcast_shapes(x.shape, y.shape)
+        x = x.movement_op(MovementOps.EXPAND, shape)
+        y = y.movement_op(MovementOps.EXPAND, shape)
+        return x.binary_op(BinaryOps.MUL, y).reduce_op(
+            ReduceOps.SUM, (len(shape) - 1,), False
         )
 
     @classmethod

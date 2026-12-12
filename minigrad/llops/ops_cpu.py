@@ -55,6 +55,8 @@ class CPUBuffer(np.ndarray,GenericExecAST):
     
     # not in use.
     def processing_op(x,op,w,C: ConvArgs):
+        if op is ProcessingOps.DOT:
+            return np.matmul(np.asarray(x), np.asarray(w)).astype(np.float32).view(CPUBuffer)
         # TODO can use sliding window view? much safer
         tx = x.movement_op(MovementOps.STRIDED,((C.bs, C.groups*C.cin*x.shape[2]*x.shape[3]), (C.groups, C.cin*x.shape[2]*x.shape[3]),
             (C.oy, C.sy*x.shape[3]), (C.ox, C.sx), (C.cin, x.shape[2]*x.shape[3]), (C.H, C.dy*x.shape[3]), (C.W, C.dx)))

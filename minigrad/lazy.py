@@ -15,15 +15,16 @@ from minigrad.ops import (
 from minigrad.llops.ops_cpu import CPUBuffer
 from minigrad.llops.ops_gpu import GPUBuffer
 from minigrad.llops.ops_rust import RCPUBuffer
-from minigrad.helpers import reduce_shape
+from minigrad.helpers import reduce_shape, broadcast_shapes
 from minigrad.helpers import ConvArgs
+from minigrad.logging import logger
 
 sys.setrecursionlimit(10000)
 LAZY = int(os.getenv("LAZY", "1"))
 USE_RUST = int(os.getenv("USE_RUST", "1"))
 
 if USE_RUST:
-    print("Using Rust backend for CPU computations.")
+    logger.debug("Using Rust backend for CPU computations.")
 
 
 class Device:
@@ -236,6 +237,23 @@ class LazyBuffer:
             LazyOp(op, (self,), arg=(axis, keepdim)),
         )
 
+    def dot(self, other: LazyBuffer):
+        # fused matrix multiplication over the last two dims, broadcasting
+        # any leading (batch) dims using numpy matmul semantics.
+        assert len(self.shape) >= 2 and len(other.shape) >= 2, "dot expects >=2d"
+        if self.shape[-1] != other.shape[-2]:
+            raise ValueError(
+                f"Cannot matmul shapes {self.shape} and {other.shape}"
+            )
+        batch = broadcast_shapes(self.shape[:-2], other.shape[:-2])
+        out_shape = tuple(batch) + (self.shape[-2], other.shape[-1])
+        return LazyBuffer(
+            out_shape,
+            self.device,
+            ProcessingOps,
+            LazyOp(ProcessingOps.DOT, (self, other)),
+        )
+
     def processing_op(x, op: ProcessingOps, w: LazyBuffer, C: ConvArgs):
         assert op == ProcessingOps.CONV
         # pad
@@ -283,8 +301,6 @@ class LazyBuffer:
         padding = [
             (max(0, -p[0]), max(0, p[1] - x.shape[i])) for i, p in enumerate(arg)
         ]
-        # print(padding)
-        # print(arg)
         if all(b == 0 and a == 0 for b, a in padding):
             return x.movement_op(MovementOps.SHRINK, arg)
         return x.movement_op(MovementOps.PAD, tuple(padding)).movement_op(
