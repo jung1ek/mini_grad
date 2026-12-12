@@ -44,16 +44,16 @@ def setup_logging():
     # File logging (no colors)
     file_format = "[{time:YYYY-MM-DD HH:mm:ss}] " "[{level}] " "[{name}] - {message}"
 
-    # logger.add(
-    #     LOGS_DIR / "app.log",
-    #     level=log_level,
-    #     format=file_format,
-    #     rotation="5 MB",
-    #     retention=5,
-    #     compression="zip",
-    #     backtrace=False,  # Keeps file size small on error events
-    #     diagnose=False,  # Keeps sensitive code data out of logs
-    # )
+    logger.add(
+        LOGS_DIR / "app.log",
+        level=log_level,
+        format=file_format,
+        rotation="5 MB",
+        retention=5,
+        compression="zip",
+        backtrace=False,  # Keeps file size small on error events
+        diagnose=False,  # Keeps sensitive code data out of logs
+    )
 
     return logger
 
