@@ -208,7 +208,9 @@ def cross_entropy_ignore_index_test(seed=109):
     ce = nn.CrossEntropyLoss(ignore_index=-100)
     logit_t = torch.tensor(logits, requires_grad=True)
     logit_m = Tensor(logits, requires_grad=True)
-    tloss = torch.nn.functional.cross_entropy(logit_t, torch.tensor(targets), ignore_index=-100)
+    tloss = torch.nn.functional.cross_entropy(
+        logit_t, torch.tensor(targets), ignore_index=-100
+    )
     mloss = ce.forward(logit_m, Tensor(targets))
     np.testing.assert_allclose(mloss.numpy(), tloss.item(), atol=1e-5, rtol=1e-3)
     tloss.backward()
@@ -302,8 +304,8 @@ class TestNN(unittest.TestCase):
             (
                 optim.Adam,
                 torch.optim.Adam,
-                dict(rate=0.01),
-                dict(lr=0.01, betas=(0.9, 0.99), eps=1e-5),
+                dict(rate=0.01, weight_decay=0.01),
+                dict(lr=0.01, betas=(0.9, 0.99), eps=1e-5, weight_decay=0.01),
             ),
         ]
         for m_cls, t_cls, m_kw, t_kw in cases:
@@ -461,8 +463,7 @@ class TestAttention(unittest.TestCase):
         batch, seq, d_model, heads = 2, 5, 8, 2
         seed_all(105)
         qkv = [
-            np.random.randn(batch, seq, d_model).astype(np.float32)
-            for _ in range(3)
+            np.random.randn(batch, seq, d_model).astype(np.float32) for _ in range(3)
         ]
 
         mha = nn.MultiHeadAttention(d_model, heads)
@@ -487,7 +488,9 @@ class TestAttention(unittest.TestCase):
         for i in range(3):
             compare(
                 mha.linears[i].weight.value.grad.numpy(),
-                torch_mha.in_proj_weight.grad[i * d_model : (i + 1) * d_model].numpy().T,
+                torch_mha.in_proj_weight.grad[i * d_model : (i + 1) * d_model]
+                .numpy()
+                .T,
             )
             compare(
                 mha.linears[i].bias.value.grad.numpy(),
@@ -507,8 +510,7 @@ class TestAttention(unittest.TestCase):
         batch, seq, d_model, heads = 2, 5, 8, 2
         seed_all(106)
         qkv = [
-            np.random.randn(batch, seq, d_model).astype(np.float32)
-            for _ in range(3)
+            np.random.randn(batch, seq, d_model).astype(np.float32) for _ in range(3)
         ]
         key_mask = np.ones((batch, seq), dtype=bool)
         key_mask[:, -1] = False  # mask out the last key of every sequence
@@ -520,16 +522,13 @@ class TestAttention(unittest.TestCase):
         sync_mha(mha, torch_mha, d_model)
 
         Tensor.training = False
-        mout = mha(
-            *[Tensor(x) for x in qkv], mask=key_mask.reshape(batch, 1, 1, seq)
-        )
+        mout = mha(*[Tensor(x) for x in qkv], mask=key_mask.reshape(batch, 1, 1, seq))
         tout, _ = torch_mha(
             *[torch.tensor(x) for x in qkv],
             key_padding_mask=torch.tensor(key_mask),
             need_weights=False,
         )
         compare(mout.numpy(), tout.detach().numpy())
-
 
 
 class TestConv2d(unittest.TestCase):
@@ -599,16 +598,12 @@ class TestPooling(unittest.TestCase):
     def test_max_pool2d(self):
         for kernel_size in [(2, 2), (2, 3), (3, 3)]:
             with self.subTest(kernel_size=kernel_size):
-                self._check(
-                    nn.MaxPool2d, torch.nn.functional.max_pool2d, kernel_size
-                )
+                self._check(nn.MaxPool2d, torch.nn.functional.max_pool2d, kernel_size)
 
     def test_avg_pool2d(self):
         for kernel_size in [(2, 2), (2, 3), (3, 3)]:
             with self.subTest(kernel_size=kernel_size):
-                self._check(
-                    nn.AvgPool2d, torch.nn.functional.avg_pool2d, kernel_size
-                )
+                self._check(nn.AvgPool2d, torch.nn.functional.avg_pool2d, kernel_size)
 
 
 if __name__ == "__main__":

@@ -166,6 +166,22 @@ class Test(unittest.TestCase):
             [(256, 256), (256, 256)], Tensor.dot, lambda x, y: x.matmul(y), atol=1e-3
         )
 
+    def test_broadcastdot(self):
+        check_ops(
+            [(10, 45, 65), (65, 45)], lambda x, y: x @ y, lambda x, y: x @ y, atol=1e-4
+        )
+
+    def test_multidot(self):
+        check_ops(
+            [(10, 45, 65), (10, 65, 45)], lambda x, y: x @ y, lambda x, y: x @ y, atol=1e-4
+        )
+        check_ops(
+            [(3, 3, 45, 65), (3, 3, 65, 45)],
+            lambda x, y: x @ y,
+            lambda x, y: x @ y,
+            atol=1e-4,
+        )
+
     def test_relu(self):
         check_ops([(45, 45, 65)], lambda x: Tensor.relu(x), lambda x: x.relu())
 

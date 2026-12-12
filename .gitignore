@@ -8,8 +8,11 @@ rust_backend/target
 rust_backend/Cargo.lock
 /.ipynb_checkpoints
 minigrad/__pycache__
-gpt_2.py
+# gpt_2.py
 data
 minigrad/models/__pycache__/
 tests/__pycache__/
 .env
+*__pycache__
+tokenizer.json
+weights

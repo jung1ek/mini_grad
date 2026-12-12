@@ -116,6 +116,27 @@ class TestOps(unittest.TestCase):
     def test_pow(self):
         helper_test_op([(45, 65), (45, 65)], lambda x, y: x**y, Tensor.pow, a=0)
 
+    def test_pow_zero_backward(self):
+        # x**2 at x=0 must not produce NaN (old backward did 0**2/0).
+        x = Tensor(
+            np.array([[-1.0, 0.0, 1.0]], dtype=np.float32), requires_grad=True
+        )
+        (x**2).sum().backward()
+        np.testing.assert_allclose(
+            x.grad.numpy(), np.array([[-2.0, 0.0, 2.0]], dtype=np.float32)
+        )
+
+    def test_var_constant_row_backward(self):
+        # LayerNorm on an all-equal row has zero variance; grad must stay finite.
+        x = Tensor(
+            np.array([[2.0, 2.0, 2.0], [1.0, 2.0, 4.0]], dtype=np.float32),
+            requires_grad=True,
+        )
+        x.var(-1, keepdim=True).sum().backward()
+        grad = x.grad.numpy()
+        assert np.isfinite(grad).all()
+        np.testing.assert_allclose(grad[0], np.zeros(3, dtype=np.float32), atol=1e-6)
+
     def test_sqrt(self):
         helper_test_op([(45, 65)], lambda x: x.sqrt(), Tensor.sqrt, a=0)
 
@@ -187,6 +208,39 @@ class TestOps(unittest.TestCase):
         helper_test_op(
             [(3, 3, 45, 65), (3, 3, 65, 45)], lambda x, y: x @ y, Tensor.dot, atol=1e-4
         )
+
+    def test_matmul_expand_path(self):
+        # old implementation: expand -> multiply -> sum
+        helper_test_op(
+            [(45, 65), (65, 100)], lambda x, y: x @ y, lambda x, y: x._matmul_expand(y), atol=1e-4
+        )
+
+    def test_matmul_fused_path(self):
+        # new implementation: fused DOT
+        helper_test_op(
+            [(45, 65), (65, 100)], lambda x, y: x @ y, lambda x, y: x._matmul_fused(y), atol=1e-4
+        )
+        helper_test_op(
+            [(10, 45, 65), (10, 65, 45)], lambda x, y: x @ y, lambda x, y: x._matmul_fused(y), atol=1e-4
+        )
+
+    def test_matmul_autoswitch(self):
+        import minigrad.tensor as T
+
+        a = Tensor(np.zeros((4, 8), dtype=np.float32))
+        b = Tensor(np.zeros((8, 16), dtype=np.float32))
+        size = Tensor._matmul_intermediate_size(a, b)
+        assert size == 4 * 8 * 16
+        expected = a.numpy() @ b.numpy()
+
+        old = T.MATMUL_FUSED_THRESHOLD
+        try:
+            T.MATMUL_FUSED_THRESHOLD = size + 1  # not heavy -> expand path
+            np.testing.assert_allclose(a.matmul(b).numpy(), expected, atol=1e-5)
+            T.MATMUL_FUSED_THRESHOLD = size - 1  # heavy -> fused path
+            np.testing.assert_allclose(a.matmul(b).numpy(), expected, atol=1e-5)
+        finally:
+            T.MATMUL_FUSED_THRESHOLD = old
 
     def test_sum_simple(self):
         helper_test_op(None, lambda x: x.sum(), Tensor.sum, vals=[[1.0, 1.0]])

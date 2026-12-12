@@ -155,3 +155,38 @@ class TestMoudule(unittest.TestCase):
             assert (p1.numpy() == p2.numpy()).all()
         assert fresh.some_attr == 42
         assert fresh.linear1.extra == {"hello": "world"}
+
+    def test_module_list_state_dict_roundtrip_grads(self):
+        import os, tempfile
+        import minigrad
+        from minigrad import nn, optim
+
+        class Net(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Linear(3, 3), nn.Linear(3, 3)])
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+        net = Net()
+        state = net.state_dict()
+        # ModuleList stores live modules in ``_items``; they must not be
+        # serialized as attrs or they shadow the freshly loaded modules.
+        assert "_items" not in state["attrs"]
+
+        path = os.path.join(tempfile.gettempdir(), "minigrad_modulelist.pkl")
+        minigrad.save(net.state_dict(), path)
+        fresh = Net()
+        minigrad.load(path, fresh)
+
+        optimizer = optim.SGD(fresh.parameters(), rate=0.1)
+        optimizer.zero_grad()
+        loss = (fresh(nn.Tensor.randn(2, 3)) ** 2).mean()
+        loss.backward()
+
+        assert all(p.grad is not None for _, p in fresh.named_parameters())
+        optimizer.step()
