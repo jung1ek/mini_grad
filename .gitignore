@@ -16,3 +16,4 @@ tests/__pycache__/
 *__pycache__
 tokenizer.json
 weights
+kaggle
