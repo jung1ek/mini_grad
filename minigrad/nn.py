@@ -1,12 +1,14 @@
 from __future__ import annotations  # let us use, runtime annotations like Module
 import math
 
-from typing import Sequence, Tuple, Dict, Any, Optional
+from typing import Sequence, Tuple, Dict, Any, Optional, Union
 import numpy as np
 from minigrad.tensor import Tensor
 
 
 class Parameter(Tensor):
+    """A Tensor that is a parameter of a Module. It shares the same data as the underlying Tensor,
+    but has a name and is registered in the Module's parameters list."""
 
     def __init__(self, x: Tensor, name: Optional[str] = None):
         object.__setattr__(self, "__dict__", x.__dict__)  # shared Tensor State
@@ -60,26 +62,36 @@ class Module:
         self.training = True
 
     def register_buffer(self, name, attr):
+        """Register a buffer (non-parameter tensor) in the module."""
+
         self.__dict__.setdefault("_buffers", {})
         self._buffers[name] = attr
         object.__setattr__(self, name, attr)
 
     def modules(self) -> Sequence[Module]:
+        """Return a list of all child modules, including self."""
+
         m: Dict[str, Module] = self.__dict__.get("_modules", {})
         return list(m.values())
 
     def eval(self) -> None:
+        """Set the module and all its children to evaluation mode."""
+
         self.training = False
         # recursive tree traverse
         for module in self.modules():  # traverse through child modules
             module.eval()
 
     def train(self) -> None:
+        """Set the module and all its children to training mode."""
+
         self.training = True
         for child_module in self.modules():
             child_module.train()
 
     def named_parameters(self) -> Sequence[Tuple[str, Parameter]]:
+        """Return a list of (name, parameter) tuples for all parameters in the module and its children."""
+
         result = []
         seen = set()
 
@@ -99,10 +111,14 @@ class Module:
         return result
 
     def parameters(self) -> Sequence[Parameter]:
+        """Return a list of all parameters in the module and its children."""
+
         # derive from named_parameters so tied parameters appear only once
         return [param for _, param in self.named_parameters()]
 
     def named_buffers(self) -> Sequence[Tuple[str, Any]]:
+        """Return a list of (name, buffer) tuples for all buffers in the module and its children."""
+
         result = []
         result.extend(self.__dict__.get("_buffers", {}).items())
         for name, module in self.__dict__.get("_modules", {}).items():
@@ -111,17 +127,25 @@ class Module:
         return result
 
     def buffers(self) -> Sequence[Any]:
+        """Return a list of all buffers in the module and its children."""
+
         return [b for _, b in self.named_buffers()]
 
     def add_parameter(self, k: str, v: Any) -> Parameter:
+        """Add a parameter to the module. If v is a Tensor, it will be wrapped in a Parameter."""
+
         val = Parameter(v, k) if isinstance(v, Tensor) else v
         self.__dict__["_parameters"][k] = val
         return val
 
-    def add_module(self, k: str, m: Any) -> Module:
+    def add_module(self, k: str, m: Any) -> None:
+        """Add a child module to the module. If m is not a Module, it will be wrapped in a Module."""
+
         self.__dict__["_modules"][k] = m
 
     def __setattr__(self, name, value):
+        """Intercept attribute assignment to register Parameters and Modules."""
+
         if isinstance(value, Module):
             self._modules[name] = value
             object.__setattr__(self, name, value)
@@ -131,6 +155,8 @@ class Module:
         elif isinstance(value, Tensor):
             # a bare Tensor assigned as an attribute is registered automatically
             existing = self.__dict__.get("_parameters", {}).get(name)
+
+            # if the attribute already exists as a Parameter, update its data instead of replacing it
             if isinstance(existing, Parameter):
                 existing.__dict__ = value.__dict__
                 existing.name = name
@@ -139,18 +165,38 @@ class Module:
             else:
                 param = Parameter(value, name)
             self._parameters[name] = param
+
             # direct attribute access returns the underlying tensor
             object.__setattr__(self, name, value)
         else:
             object.__setattr__(self, name, value)
 
     def forward(self, *args, **kwds):
+        """Define the forward pass of the module. Must be implemented by subclasses."""
         raise NotImplementedError
 
     def __call__(self, *args, **kwds):
+        """Call the module with the given arguments, invoking the forward pass."""
+
         return self.forward(*args, **kwds)
 
+    @staticmethod
+    def _holds_modules(value: Any) -> bool:
+        """Module references (or containers of them) must never be serialized as
+        plain attrs: child modules are already captured under ``modules`` and
+        restoring raw module objects would make forward/optimizer disagree."""
+
+        if isinstance(value, Module):
+            return True
+        if isinstance(value, (list, tuple)):
+            return any(isinstance(v, Module) for v in value)
+        if isinstance(value, dict):
+            return any(isinstance(v, Module) for v in value.values())
+        return False
+
     def state_dict(self) -> Dict[str, Any]:
+        """Return a dictionary containing the state of the module, including parameters, buffers, and child modules."""
+
         state = {
             "__class__": self.__class__.__name__,
             "attrs": {},
@@ -173,10 +219,14 @@ class Module:
                 or name in state["modules"]
             ):
                 continue
+            if self._holds_modules(value):
+                continue
             state["attrs"][name] = value
         return state
 
     def load_state_dict(self, state_dict: Dict[str, Any], strict: bool = True):
+        """Load the state of the module from a state dictionary, updating parameters, buffers, and child modules."""
+
         # backward compat: flat {name: Tensor} dict of parameters
         if "params" not in state_dict:
             for name, param in self.named_parameters():
@@ -212,6 +262,8 @@ class Module:
                 or name in self.__dict__.get("_modules", {})
             ):
                 continue
+            if self._holds_modules(value):
+                continue
             object.__setattr__(self, name, value)
         return self
 
@@ -230,23 +282,31 @@ class ModuleList(Module):
 
     @property
     def modules(self):
+        """Return the list of child modules in the ModuleList."""
         return self._items
 
     @modules.setter
     def modules(self, value):
+        """Set the list of child modules in the ModuleList."""
         self._items = _ModuleItems(value)
 
     def _sync_modules(self):
+        """Synchronize the _modules dictionary with the _items list."""
+
         self._modules = {
             str(i): m for i, m in enumerate(self._items) if isinstance(m, Module)
         }
 
     def __getitem__(self, index):
+        """Get a child module by index or slice from the ModuleList."""
+
         if isinstance(index, slice):
             return ModuleList(self._items[index])
         return self._items[index]
 
     def __setitem__(self, index: int, module: Module):
+        """Set a child module at the given index in the ModuleList."""
+
         if not isinstance(module, Module):
             raise TypeError(
                 f"ModuleList items must be Module, got {type(module).__name__}"
@@ -257,12 +317,16 @@ class ModuleList(Module):
         self._sync_modules()
 
     def __iter__(self):
+        """Return an iterator over the child modules in the ModuleList."""
         return iter(self._items)
 
     def __len__(self):
+        """Return the number of child modules in the ModuleList."""
         return len(self._items)
 
-    def append(self, module: Module):
+    def append(self, module: Module) -> ModuleList:
+        """Append a child module to the end of the ModuleList."""
+
         if not isinstance(module, Module):
             raise TypeError(
                 f"ModuleList items must be Module, got {type(module).__name__}"
@@ -272,29 +336,31 @@ class ModuleList(Module):
         self._modules[str(i)] = module
         return self
 
-    def extend(self, modules: Sequence[Module]):
+    def extend(self, modules: Sequence[Module]) -> ModuleList:
+        """Extend the ModuleList by appending child modules from the given sequence."""
+
         for m in modules:
             self.append(m)
         return self
 
 
 class Embedding(Module):
-    def __init__(self, vocab, d_model):
+    def __init__(self, vocab: int, d_model: int):
         super().__init__()
         self.embedding = Parameter(Tensor.randn(vocab, d_model))
 
-    def forward(self, x: Tensor):
+    def forward(self, x: Tensor) -> Tensor:
         # gather: input_x[tokens] expands (batch, seq_len) -> (batch, seq_len, d_model) lazily
         return self.embedding[x]
 
 
 class Linear(Module):
-    def __init__(self, in_features, out_featues):
+    def __init__(self, in_features: int, out_featues: int):
         super().__init__()
         self.weight = Parameter(Tensor.xavier_uniform(in_features, out_featues))
-        self.bias = Parameter(Tensor.randn(out_featues))
+        self.bias = Parameter(Tensor.zeros(out_featues))
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         return x @ self.weight + self.bias
 
 
@@ -303,7 +369,7 @@ class CrossEntropyLoss:
     def __init__(self, ignore_index=-100):
         self.ignore_index = ignore_index
 
-    def forward(self, logits: Tensor, targets: Tensor):
+    def forward(self, logits: Tensor, targets: Tensor) -> Tensor:
         # logits might be raw.
         log_probs = logits.log_softmax(-1)
 
@@ -337,14 +403,11 @@ class CrossEntropyLoss:
         safe_t = t.copy()
         if self.ignore_index is not None:
             safe_t = np.where(safe_t == self.ignore_index, 0, safe_t)
-        nll = -(
-            log_probs
-            * Tensor(
-                np.eye(logits.shape[-1], dtype=np.float32)[safe_t.reshape(-1)].reshape(
-                    *t.shape, -1
-                )
-            )
-        ).sum(-1)
+        # build the one-hot directly: np.eye(V) would allocate O(V^2) memory
+        # (for GPT-2's vocab that is ~6.5 GB) just to gather rows.
+        onehot = np.zeros((*t.shape, logits.shape[-1]), dtype=np.float32)
+        np.put_along_axis(onehot, safe_t[..., None], 1.0, axis=-1)
+        nll = -(log_probs * Tensor(onehot)).sum(-1)
         if self.ignore_index is not None:
             keep = Tensor((t != self.ignore_index).astype(np.float32))
         else:
@@ -359,7 +422,7 @@ class BinaryCrossEntropyLoss:
     def __init__(self):
         pass
 
-    def forward(self, logits: Tensor, targets: Tensor):
+    def forward(self, logits: Tensor, targets: Tensor) -> Tensor:
         eps = 1e-9
         loss = -(
             targets * (logits + eps).log() + (1 - targets) * (1 - logits + eps).log()
@@ -371,13 +434,13 @@ class Conv2d(Module):
 
     def __init__(
         self,
-        in_channels,
-        out_channels,
-        kernel_size=2,
-        stride=1,
-        padding=0,
-        dilation=1,
-        bias=False,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: Union[int, Tuple[int]] = 2,
+        stride: int = 1,
+        padding: int = 0,
+        dilation: int = 1,
+        bias: bool = False,
     ):
         super().__init__()
         kernel_size = (
@@ -389,7 +452,7 @@ class Conv2d(Module):
         self.padding = padding
         self.dilation = dilation
 
-    def forward(self, x: Tensor):
+    def forward(self, x: Tensor) -> Tensor:
         return (
             x.conv2d(
                 self.weight,
@@ -410,31 +473,31 @@ class Conv2d(Module):
 
 class MaxPool2d(Module):
 
-    def __init__(self, kernel_size):
+    def __init__(self, kernel_size: Union[int, Tuple[int]]):
         super().__init__()
         self.kernel_size = (
             (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
         )
 
-    def forward(self, x: Tensor, *args, **kwds):
+    def forward(self, x: Tensor, *args, **kwds) -> Tensor:
         return x.max_pool2d(kernel_size=self.kernel_size)
 
 
 class AvgPool2d(Module):
 
-    def __init__(self, kernel_size):
+    def __init__(self, kernel_size: int):
         super().__init__()
         self.kernel_size = (
             (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
         )
 
-    def forward(self, x: Tensor, *args, **kwds):
+    def forward(self, x: Tensor) -> Tensor:
         return x.avg_pool2d(self.kernel_size)
 
 
 class MultiHeadAttention(Module):
 
-    def __init__(self, d_model, num_heads, dropout=0.1):
+    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.1):
         super().__init__()
         self.linears = ModuleList(
             [
@@ -448,7 +511,13 @@ class MultiHeadAttention(Module):
         self.h_dim = d_model // num_heads
         self.dropout = dropout
 
-    def forward(self, query: Tensor, key: Tensor, value: Tensor, mask=None):
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        mask: Union[Tensor, np.ndarray] = None,
+    ) -> Tensor:
         # x: [B,S,d_model]
 
         # linear proj for each heads
