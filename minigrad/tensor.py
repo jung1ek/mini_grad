@@ -61,15 +61,20 @@ class Tensor:
         # preserve autograd attributes across device transfer
         ret.requires_grad = self.requires_grad
         ret._ctx = self._ctx
-        if self.grad:
+        if self.grad is not None:
             ret.grad = self.grad.to(device)
         return ret
     
     def to_(self,device:str)-> Tensor:
-        assert self.lazydata.realized is None
-        self.lazydata.device = device
-        if self.grad:
-            self.grad.lazydata.device = device
+        """Move this tensor to ``device`` in place (even if already realized)."""
+        if self.device == device:
+            return self
+        # ``to`` handles realized buffers by round-tripping through the host.
+        moved = self.to(device)
+        self.lazydata = moved.lazydata
+        if moved.grad is not None:
+            self.grad = moved.grad
+        return self
     
     def size(self,x=None)-> int:
         if x is None:
@@ -131,6 +136,8 @@ class Tensor:
         if not isinstance(x,Tensor):
             x = Tensor(x)
         assert self.shape == x.shape
+        if x.device != self.device:
+            x = x.to(self.device)
         self.lazydata = x.lazydata
         return x
     
@@ -480,9 +487,13 @@ class Tensor:
     @staticmethod
     def broadcasted(fxn : Function, x: Tensor, y: Tensor) -> Tensor:
         # prototype tensor
-        tt = [arg for arg in [x,y] if isinstance(arg,Tensor)][0] 
+        tt = [arg for arg in [x,y] if isinstance(arg,Tensor)][0]
+        # operate on the GPU if either operand lives there: host constants
+        # (masks, one-hot targets, ...) are uploaded instead of leaving a CPU
+        # leaf inside a GPU graph.
+        device = "gpu" if any(isinstance(a, Tensor) and a.device == "gpu" for a in (x, y)) else tt.device
         # convert number to Tensor
-        x,y = [Tensor([t],device=tt.device,requires_grad=False) if not isinstance(t, Tensor) else t for t in [x,y]]
+        x,y = [Tensor([t],device=device,requires_grad=False) if not isinstance(t, Tensor) else t.to(device) for t in [x,y]]
         # reshape for boradcasting, x=(2,3), then y=(1,1)
         x,y = [t.reshape(*([1]*(max(len(x.shape), len(y.shape))-len(t.shape)) + list(t.shape))) for t in [x,y]]
         # calculate output shape, eg: (2,3) vs (1,1) Result: (2,3)

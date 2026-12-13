@@ -74,6 +74,41 @@ class Module:
         m: Dict[str, Module] = self.__dict__.get("_modules", {})
         return list(m.values())
 
+    @property
+    def device(self) -> Optional[str]:
+        """Device of this module, inferred from its first parameter/buffer."""
+
+        for _, param in self.named_parameters():
+            return param.device
+        for _, buf in self.named_buffers():
+            if isinstance(buf, Tensor):
+                return buf.device
+        return None
+
+    def to(self, device: str) -> Module:
+        """Move this module and all its children to `device` (in place).
+
+        Every parameter and buffer (including those nested in child modules and
+        ModuleLists) is transferred, so the next forward pass runs on `device`.
+        """
+
+        for _, param in self.named_parameters():
+            param.to_(device)
+        for _, buf in self.named_buffers():
+            if isinstance(buf, Tensor):
+                buf.to_(device)
+        return self
+
+    def cpu(self) -> Module:
+        """Move the module to the CPU."""
+
+        return self.to("cpu")
+
+    def gpu(self) -> Module:
+        """Move the module to the GPU."""
+
+        return self.to("gpu")
+
     def eval(self) -> None:
         """Set the module and all its children to evaluation mode."""
 
@@ -178,6 +213,18 @@ class Module:
     def __call__(self, *args, **kwds):
         """Call the module with the given arguments, invoking the forward pass."""
 
+        # Keeps the forward pass on the module's device even when the caller
+        # hands in freshly created (CPU) tensors, e.g. a batch from a loader.
+        device = self.device
+        if device is not None:
+            args = tuple(
+                a.to(device) if isinstance(a, Tensor) and a.device != device else a
+                for a in args
+            )
+            kwds = {
+                k: (v.to(device) if isinstance(v, Tensor) and v.device != device else v)
+                for k, v in kwds.items()
+            }
         return self.forward(*args, **kwds)
 
     @staticmethod

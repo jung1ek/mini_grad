@@ -280,6 +280,22 @@ class GPUBuffer(ExplicitExecAST):
                 # constant element and may be freely reshaped (e.g. the mean /
                 # keepdim backward paths reshape reduced-to-(1,) scalars).
                 if not is_contiguous(buf.shape, buf.stride):
+                    # Collapse broadcast dims: if the non-broadcast dims form a
+                    # contiguous block, a reshape onto that block's element count
+                    # just relabels it. This matters when a shared leaf has been
+                    # broadcast (stride 0) on one path before being reshaped.
+                    nc_shape = tuple(
+                        d for d, st in zip(buf.shape, buf.stride) if st != 0
+                    )
+                    nc_stride = tuple(st for st in buf.stride if st != 0)
+                    if (
+                        not hasattr(buf, "offset")
+                        and nc_stride == gen_stride(nc_shape)
+                        and math.prod(x.arg) == math.prod(nc_shape)
+                    ):
+                        buf.stride = gen_stride(x.arg)
+                        buf.shape = x.arg
+                        return src[0][0], buf
                     if any(s != 0 for s in buf.stride):
                         raise NeedRealize(x.src[0])
                     buf.stride = (0,) * len(x.arg)
@@ -338,6 +354,28 @@ class GPUBuffer(ExplicitExecAST):
                 slot = slot_by_obj.get(id(buf))
                 assert slot is not None
                 return f"{slot}_val", buf
+
+            if x.op == MovementOps.MASKED_FILL:
+                buf = src[0][1]
+                mask, value = x.arg
+                # The mask is indexed by the same flat gid as the output and is
+                # broadcast to the logical output shape, so it lines up with the
+                # source expression regardless of the source's strides/offsets.
+                mask_np = mask.numpy() if hasattr(mask, "numpy") else np.asarray(mask)
+                mask_np = np.broadcast_to(mask_np, buf.shape).astype(np.float32)
+                mbuf = cls.fromCPU(np.ascontiguousarray(mask_np))
+                slot = register(mbuf)
+                val = float(value)
+                if math.isnan(val):
+                    val_s = "NAN"
+                elif math.isinf(val):
+                    val_s = "INFINITY" if val > 0 else "(-INFINITY)"
+                else:
+                    val_s = f"{val!r}f"
+                return (
+                    f"({slot}[{slot}_idx] > 0.5f ? {val_s} : {src[0][0]})",
+                    buf,
+                )
 
             if x.op == MovementOps.FLIP:
                 buf = src[0][1]

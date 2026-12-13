@@ -295,23 +295,29 @@ def gen_index_with_padding(buf, shape, strides, name, reduce_axes=None, reduce_v
 
     return code
 
-def find_reduce(node, shape):
+def find_reduce(node, shape, _seen=None):
     """Recursively search for a reduction operation in the computation graph starting from `node`.
     Returns a tuple of (reduce_node, reduce_shape) if found, otherwise (None, None)."""
 
     if not isinstance(node, LazyOp):
         return None, None
-    
+
+    if _seen is None:
+        _seen = set()
+    if id(node) in _seen:
+        return None, None
+    _seen.add(id(node))
+
     # Search children first (depth-first, post-order traversal)
     for s in getattr(node, "src", []):
         # Handle LazyBuffer wrapper
         if hasattr(s, "op"):
-            r, sh = find_reduce(s.op, s.shape)
+            r, sh = find_reduce(s.op, s.shape, _seen)
             if r is not None:
                 return r, sh
         # Handle direct LazyOp
         elif isinstance(s, LazyOp):
-            r, sh = find_reduce(s, shape)
+            r, sh = find_reduce(s, shape, _seen)
             if r is not None:
                 return r, sh
     
@@ -321,28 +327,47 @@ def find_reduce(node, shape):
     return None, None
 
 
-def replace_node(node, target, replacement):
+def replace_node(node, target, replacement, _memo=None):
     """Recursively replace a target node in the computation graph with a replacement node.
-    This function traverses the graph starting from `node`, and replaces any occurrence of 
-    `target` with `replacement`. It returns a new graph with the replacement applied."""
-    
-    if node is target:
-        return replacement
-    if not hasattr(node, "src"):
-        return node
-    # A realized intermediate is a leaf: its op subtree was freed (lazy.py
-    # deletes .op after realization), so there is nothing below it to replace.
-    if getattr(node, "realized", None) is not None:
-        return node
-    new_src = []
-    for s in node.src:
+    This function traverses the graph starting from `node`, and replaces any occurrence of
+    `target` with `replacement`. It returns a new graph with the replacement applied.
+
+    LazyBuffer rebuilds are memoized by identity so a shared subgraph (DAG) is
+    rebuilt once instead of being duplicated for every path. Repeated schedule
+    passes would otherwise grow the graph exponentially."""
+
+    if _memo is None:
+        _memo = {}
+
+    def rec_buffer(s):
         if getattr(s, "realized", None) is not None:
-            # keep realized buffers untouched (leaf-safe) rather than recursing
-            # into a freed .op graph.
-            new_src.append(s)
-        elif hasattr(s, "op"):
-            new_src.append(type(s)(s.shape, s.device, s.op_type,
-                                   replace_node(s.op, target, replacement)))
-        else:
-            new_src.append(replace_node(s, target, replacement))
-    return LazyOp(node.op, tuple(new_src), arg=node.arg)
+            return s
+        if not hasattr(s, "op"):
+            return rec(s)
+        key = id(s)
+        if key in _memo:
+            return _memo[key]
+        # Reserve the slot before recursing to be safe against diamonds.
+        new_op = replace_node(s.op, target, replacement, _memo)
+        new_buf = type(s)(s.shape, s.device, s.op_type, new_op)
+        _memo[key] = new_buf
+        return new_buf
+
+    def rec(node):
+        if node is target:
+            return replacement
+        if not hasattr(node, "src"):
+            return node
+        if getattr(node, "realized", None) is not None:
+            return node
+        new_src = []
+        for s in node.src:
+            if getattr(s, "realized", None) is not None:
+                new_src.append(s)
+            elif hasattr(s, "op"):
+                new_src.append(rec_buffer(s))
+            else:
+                new_src.append(rec(s))
+        return LazyOp(node.op, tuple(new_src), arg=node.arg)
+
+    return rec(node)
