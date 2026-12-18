@@ -182,6 +182,8 @@ class Tensor:
         #TODO to take axis, and change to shape
         return self.reshape(*shape)
 
+    def pad(self,pad): return self._pad.apply(self,pad=pad)
+
     #function to resovle dim, make positive axes
     def _resolve_dim(self,dim:int):
         ndim = len(self.shape)

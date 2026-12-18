@@ -326,6 +326,31 @@ class Dot(Function):
 
 
 # Movement ops
+class Pad(Function):
+    def forward(self, x: LazyBuffer, pad) -> LazyBuffer:
+        assert len(pad) % 2 == 0, "pad must be a sequence of (before, after) pairs"
+        ndim = len(x.shape)
+        npairs = len(pad) // 2
+        assert npairs <= ndim, f"pad has {npairs} dims but input has {ndim}"
+        self.input_shape = x.shape
+        arg = [(0, 0)] * ndim
+        for i in range(npairs):
+            before, after = pad[2 * i], pad[2 * i + 1]
+            assert before >= 0 and after >= 0, "negative pad is not supported"
+            arg[ndim - 1 - i] = (before, after)
+        self.pad_arg = tuple(arg)
+        return x.movement_op(MovementOps.PAD, self.pad_arg)
+
+    def backward(self, output_grad: LazyBuffer) -> Union[LazyBuffer, None]:
+        if not self.need_input_grad[0]:
+            return None
+        arg = tuple(
+            (before, before + size)
+            for (before, _), size in zip(self.pad_arg, self.input_shape)
+        )
+        return output_grad.movement_op(MovementOps.SHRINK, arg)
+
+
 class Reshape(Function):  # x is LazyBuffer.
     def forward(self, x: LazyBuffer, shape: tuple) -> LazyBuffer:
         self.input_shape = x.shape  # original shape
